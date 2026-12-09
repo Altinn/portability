@@ -80,6 +80,20 @@ jobs:
           sed -i "s|\${S3_ENDPOINT}|$S3_ENDPOINT|g" \
             bootstrap-test/main.tf
 
+
+      - name: Enable bucket versioning
+        run: |
+          aws s3api put-bucket-versioning \
+            --bucket "$S3_BUCKET" \
+            --versioning-configuration Status=Enabled \
+            --endpoint-url "$S3_ENDPOINT"
+
+      - name: Verify bucket versioning
+        run: |
+          aws s3api get-bucket-versioning \
+            --bucket "$S3_BUCKET" \
+            --endpoint-url "$S3_ENDPOINT"
+
       - name: Terraform Init
         working-directory: bootstrap-test
         run: terraform init
