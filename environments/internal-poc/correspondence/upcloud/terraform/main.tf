@@ -6,10 +6,11 @@ module "network" {
   enable_nat = var.enable_kubernetes
 }
 
+
 module "postgresql" {
   count              = var.enable_postgresql ? 1 : 0
   source             = "../../../../../cloud-providers/upcloud/terraform/modules/postgresql"
-  name               = "${var.name_prefix}-postgres"
+  name               = "${var.name_prefix}-pg"
   zone               = var.zone
   network_id         = module.network.network_id
   network_cidr       = var.network_cidr
@@ -19,6 +20,7 @@ module "postgresql" {
   backups            = var.postgresql_backups
   postgresql_version = var.postgresql_version
 }
+
 
 module "kubernetes_cluster" {
   count               = var.enable_kubernetes ? 1 : 0
@@ -36,7 +38,7 @@ module "kubernetes_cluster" {
 module "valkey" {
   count        = var.enable_valkey ? 1 : 0
   source       = "../../../../../cloud-providers/upcloud/terraform/modules/valkey"
-  name         = "${var.name_prefix}-valkey"
+  name         = "${var.name_prefix}-vk"
   zone         = var.zone
   network_id   = module.network.network_id
   network_cidr = var.network_cidr
