@@ -1,0 +1,62 @@
+
+name: UpCloud - Connectivity Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  connectivity-test:
+    name: Test UpCloud connectivity
+    runs-on: ubuntu-latest
+    environment: upcloud-poc
+
+    env:
+      UPCLOUD_TOKEN: ${{ secrets.UPCLOUD_TOKEN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.UPCLOUD_S3_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.UPCLOUD_S3_SECRET_KEY }}
+      AWS_DEFAULT_REGION: ${{ vars.UPCLOUD_S3_REGION }}
+      AWS_EC2_METADATA_DISABLED: "true"
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      S3_ENDPOINT: ${{ vars.UPCLOUD_S3_ENDPOINT }}
+      S3_BUCKET: ${{ vars.UPCLOUD_TFSTATE_BUCKET }}
+
+    steps:
+      - name: Test UpCloud API
+        run: |
+          curl --fail --silent --show-error \
+            -H "Authorization: Bearer $UPCLOUD_TOKEN" \
+            https://api.upcloud.com/1.3/account \
+            --output /dev/null
+
+          echo "UpCloud API connection successful"
+
+      - name: Check AWS CLI
+        run: aws --version
+
+      - name: Test Object Storage
+        run: |
+          aws s3 ls "s3://$S3_BUCKET/" \
+            --endpoint-url "$S3_ENDPOINT"
+
+      - name: Test write and read
+        run: |
+          TEST_KEY="correspondence/poc/test/connectivity-${GITHUB_RUN_ID}.txt"
+
+          echo "UpCloud connectivity test" > test.txt
+
+          aws s3 cp test.txt "s3://$S3_BUCKET/$TEST_KEY" \
+            --endpoint-url "$S3_ENDPOINT"
+
+          aws s3 cp "s3://$S3_BUCKET/$TEST_KEY" result.txt \
+            --endpoint-url "$S3_ENDPOINT"
+
+          cmp test.txt result.txt
+
+          aws s3 rm "s3://$S3_BUCKET/$TEST_KEY" \
+            --endpoint-url "$S3_ENDPOINT"
+
+          echo "Object Storage read/write/delete successful"
