@@ -1,10 +1,11 @@
 # Phase 2A: networking only. Change through a reviewed commit for later stages.
-name_prefix       = "altinn-corr-internal-poc"
-zone              = "fi-hel1"
-network_cidr      = "10.20.0.0/24"
-enable_postgresql = true
-enable_kubernetes = true
-enable_valkey     = false
+name_prefix           = "altinn-corr-internal-poc"
+zone                  = "fi-hel1"
+network_cidr          = "10.20.0.0/24"
+enable_postgresql     = true
+enable_kubernetes     = true
+enable_object_storage = true
+enable_valkey         = false
 
 # Confirm plans and quota in the workspace before enabling these services.
 postgresql_version     = "17"
