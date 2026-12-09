@@ -1,0 +1,299 @@
+name: UpCloud - Object Storage Connectivity
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialize against the existing UpCloud Terraform workflow.
+concurrency:
+  group: upcloud-correspondence-poc
+  cancel-in-progress: false
+
+jobs:
+  connectivity:
+    runs-on: ubuntu-24.04
+    environment: upcloud-poc
+    timeout-minutes: 30
+    env:
+      UPCLOUD_TOKEN: ${{ secrets.UPCLOUD_TOKEN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.UPCLOUD_S3_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.UPCLOUD_S3_SECRET_KEY }}
+      AWS_DEFAULT_REGION: ${{ vars.UPCLOUD_S3_REGION }}
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      S3_ENDPOINT: ${{ vars.UPCLOUD_S3_ENDPOINT }}
+      S3_BUCKET: ${{ vars.UPCLOUD_TFSTATE_BUCKET }}
+      STATE_KEY: correspondence/poc/terraform.tfstate
+      API: https://api.upcloud.com/1.3
+      NS: corr-s3-probe-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Initialize temporary workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/upcloud-connectivity.XXXXXXXX")
+          printf 'WORK=%s\nKUBECONFIG=%s/kubeconfig\n' "$work" "$work" >> "$GITHUB_ENV"
+
+      - name: Discover application storage and cluster credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          command -v kubectl >/dev/null
+          command -v jq >/dev/null
+          command -v aws >/dev/null
+          test -n "$UPCLOUD_TOKEN"
+          [[ "$S3_ENDPOINT" =~ ^https://[a-z0-9-]+\.upcloudobjects\.com$ ]]
+          api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+          aws s3 cp "s3://$S3_BUCKET/$STATE_KEY" "$WORK/state.json" --endpoint-url "$S3_ENDPOINT" --only-show-errors
+          jq -er '.outputs.kubernetes_cluster_id.value | strings | select(length>0)' "$WORK/state.json" > "$WORK/cluster-id"
+          jq -er '.outputs.object_storage_id.value | strings | select(length>0)' "$WORK/state.json" > "$WORK/storage-id"
+          for item in endpoint bucket region; do
+            jq -erj --arg output "object_storage_$item" '.outputs[$output].value | strings | select(length>0)' "$WORK/state.json" > "$WORK/app-$item"
+          done
+          for identity in runtime setup; do
+            for field in access_key_id secret_access_key; do
+              file="$WORK/$identity-$field"
+              jq -erj --arg output "object_storage_${identity}_credentials" --arg field "$field" '.outputs[$output].value[$field] | strings | select(length>0)' "$WORK/state.json" > "$file"
+              value=$(cat "$file")
+              [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]]
+              printf '::add-mask::%s\n' "${value//%/%25}"
+              unset value
+            done
+          done
+          rm -f "$WORK/state.json"
+          cluster=$(cat "$WORK/cluster-id")
+          storage=$(cat "$WORK/storage-id")
+          endpoint=$(cat "$WORK/app-endpoint")
+          bucket=$(cat "$WORK/app-bucket")
+          [[ "$cluster" =~ ^[0-9a-fA-F-]{36}$ && "$storage" =~ ^[0-9a-fA-F-]{36}$ ]]
+          [[ "$endpoint" =~ ^https://[a-z0-9-]+-private\.upcloudobjects\.com$ ]]
+          [[ "$endpoint" != "$S3_ENDPOINT" && "$endpoint" != "${S3_ENDPOINT%.upcloudobjects.com}-private.upcloudobjects.com" && "$bucket" != "$S3_BUCKET" && "$bucket" == correspondence ]]
+          api "$API/object-storage-2/$storage" > "$WORK/storage.json"
+          jq -e --arg endpoint "${endpoint#https://}" '.name == "altinn-corr-internal-poc-storage" and .operational_state == "running" and (.endpoints | any(.type == "private" and .domain_name == $endpoint)) and (.endpoints | all(.type != "public"))' "$WORK/storage.json" >/dev/null || { echo 'Application storage identity or private-only endpoint not verified'; exit 1; }
+          api "$API/kubernetes/$cluster" > "$WORK/cluster.json"
+          jq -e '.name == "altinn-corr-internal-poc-k8s" and .state == "running" and .private_node_groups == true' "$WORK/cluster.json" >/dev/null
+          jq -e '.control_plane_ip_filter | arrays' "$WORK/cluster.json" > "$WORK/original-filter.json"
+          api "$API/kubernetes/$cluster/kubeconfig" | jq -er '.kubeconfig | strings | select(length>0)' > "$KUBECONFIG"
+          chmod 600 "$KUBECONFIG"
+          echo 'Application storage is separate from the Terraform backend and has only a private endpoint.'
+
+      - name: Temporarily allow runner IPv4 address
+        shell: bash
+        run: |
+          set -euo pipefail
+          api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+          cluster=$(cat "$WORK/cluster-id")
+          ip=$(curl -4 --fail --silent --show-error --max-time 15 https://api.ipify.org)
+          python3 - "$ip" "$WORK" <<'PY'
+          import ipaddress,json,sys,pathlib
+          ip=ipaddress.IPv4Address(sys.argv[1]); work=pathlib.Path(sys.argv[2])
+          if not ip.is_global: raise SystemExit('Runner IPv4 is not globally routable')
+          original=json.loads((work/'original-filter.json').read_text())
+          if not all(isinstance(x,str) for x in original): raise SystemExit('Unexpected filter format')
+          networks=[ipaddress.ip_network(x,strict=False) for x in original]
+          if any(n.prefixlen==0 for n in networks): raise SystemExit('Existing filter allows all addresses; review it first')
+          updated=original if any(ip.version==n.version and ip in n for n in networks) else original+[f'{ip}/32']
+          (work/'updated-filter.json').write_text(json.dumps(updated))
+          (work/'patch.json').write_text(json.dumps({'control_plane_ip_filter':updated}))
+          PY
+          if [[ $(jq -cS 'sort' "$WORK/original-filter.json") != $(jq -cS 'sort' "$WORK/updated-filter.json") ]]; then
+            # Save marker before PATCH, in case the response is lost.
+            touch "$WORK/filter-patch-attempted"
+            api -X PATCH -H 'Content-Type: application/json' --data-binary "@$WORK/patch.json" "$API/kubernetes/$cluster" > /dev/null
+            echo 'Runner IPv4 temporarily added to Kubernetes API filter.'
+          else
+            echo 'Runner already covered by existing API filter.'
+          fi
+
+      - name: Verify Kubernetes API and worker nodes
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 24); do
+            if kubectl --request-timeout=10s get nodes -o json > "$WORK/nodes.json" 2>/dev/null; then break; fi
+            if [[ "$attempt" == 24 ]]; then echo 'Kubernetes API unreachable; check filter propagation and runner egress IP.'; exit 1; fi
+            sleep 5
+          done
+          kubectl wait --for=condition=Ready nodes --all --timeout=120s
+          kubectl get nodes -o wide
+          kubectl get nodes -o json | jq -e '[.items[] | select(any(.status.conditions[]; .type=="Ready" and .status=="True"))] | length>=2' >/dev/null
+          kubectl get storageclass
+          echo 'Kubernetes API reachable; at least two worker nodes Ready.'
+
+      - name: Enable versioning and verify application S3 access inside Kubernetes
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl --request-timeout=30s create namespace "$NS"
+          touch "$WORK/namespace-created"
+          # Only application storage credentials enter Kubernetes, never backend keys.
+          kubectl -n "$NS" create secret generic s3-probe \
+            --from-file=endpoint="$WORK/app-endpoint" --from-file=bucket="$WORK/app-bucket" \
+            --from-file=region="$WORK/app-region" \
+            --from-file=runtime-id="$WORK/runtime-access_key_id" \
+            --from-file=runtime-key="$WORK/runtime-secret_access_key" \
+            --from-file=setup-id="$WORK/setup-access_key_id" \
+            --from-file=setup-key="$WORK/setup-secret_access_key"
+          rm -f "$WORK/"{runtime,setup}-{access_key_id,secret_access_key}
+          kubectl -n "$NS" create -f - <<'MANIFEST'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: s3-connectivity
+          spec:
+            restartPolicy: Never
+            activeDeadlineSeconds: 420
+            automountServiceAccountToken: false
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 10001
+              seccompProfile:
+                type: RuntimeDefault
+            containers:
+              - name: aws-cli
+                image: amazon/aws-cli:2.31.16
+                imagePullPolicy: IfNotPresent
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 96Mi
+                  limits:
+                    cpu: 500m
+                    memory: 512Mi
+                env:
+                  - name: PROBE_NAMESPACE
+                    valueFrom:
+                      fieldRef:
+                        fieldPath: metadata.namespace
+                command: ["/bin/bash", "-ec"]
+                args:
+                  - |
+                    set -euo pipefail
+                    umask 077
+                    export HOME=/tmp AWS_CONFIG_FILE=/tmp/aws-config AWS_PAGER=''
+                    export AWS_EC2_METADATA_DISABLED=true AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+                    export AWS_DEFAULT_REGION="$(cat /probe/region)" AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=3
+                    printf '[default]\ns3 =\n    addressing_style = path\n' > "$AWS_CONFIG_FILE"
+                    endpoint=$(cat /probe/endpoint)
+                    bucket=$(cat /probe/bucket)
+                    key="_connectivity/$PROBE_NAMESPACE.txt"
+                    [[ "$PROBE_NAMESPACE" =~ ^corr-s3-probe-[0-9]+-[0-9]+$ ]]
+                    s3() {
+                      local identity=$1
+                      shift
+                      AWS_ACCESS_KEY_ID="$(cat /probe/$identity-id)" AWS_SECRET_ACCESS_KEY="$(cat /probe/$identity-key)" \
+                        aws --no-cli-pager --endpoint-url "$endpoint" --cli-connect-timeout 10 --cli-read-timeout 20 s3api "$@"
+                    }
+                    # Setup-only identity cannot read/write normal application objects.
+                    status=$(s3 setup get-bucket-versioning --bucket "$bucket" --query Status --output text)
+                    if [[ "$status" != Enabled ]]; then
+                      s3 setup put-bucket-versioning --bucket "$bucket" --versioning-configuration Status=Enabled
+                    fi
+                    [[ $(s3 setup get-bucket-versioning --bucket "$bucket" --query Status --output text) == Enabled ]]
+                    echo 'Application bucket versioning Enabled.'
+                    # Remove all versions/delete markers of ONLY the unique probe key.
+                    cleanup_versions() {
+                      local kind ids id
+                      for kind in Versions DeleteMarkers; do
+                        ids=$(s3 setup list-object-versions --bucket "$bucket" --prefix "$key" --query "$kind[?Key=='$key'].VersionId" --output text) || return 1
+                        for id in $ids; do
+                          [[ "$id" == None ]] && continue
+                          s3 setup delete-object --bucket "$bucket" --key "$key" --version-id "$id" >/dev/null || return 1
+                        done
+                      done
+                    }
+                    finish() {
+                      local rc=$?
+                      trap - EXIT
+                      if ! cleanup_versions; then echo 'WARNING: synthetic probe version cleanup failed; inspect the exact _connectivity key.'; rc=1; fi
+                      rm -f /tmp/probe.txt /tmp/result.txt /tmp/unsigned.txt /tmp/unsigned.err
+                      exit "$rc"
+                    }
+                    trap finish EXIT
+                    printf 'UpCloud Correspondence S3 probe %s\n' "$PROBE_NAMESPACE" > /tmp/probe.txt
+                    s3 runtime list-objects-v2 --bucket "$bucket" --prefix "$key" --max-keys 1 >/dev/null
+                    version=$(s3 runtime put-object --bucket "$bucket" --key "$key" --body /tmp/probe.txt --query VersionId --output text)
+                    [[ -n "$version" && "$version" != None && "$version" != null ]]
+                    s3 runtime get-object --bucket "$bucket" --key "$key" /tmp/result.txt >/dev/null
+                    [[ $(sha256sum /tmp/probe.txt | cut -d' ' -f1) == $(sha256sum /tmp/result.txt | cut -d' ' -f1) ]]
+                    echo 'Application credentials: upload and download checksum OK.'
+                    # Verify anonymous access is rejected, rather than merely assuming privacy.
+                    if aws --no-cli-pager --no-sign-request --endpoint-url "$endpoint" --cli-connect-timeout 10 --cli-read-timeout 20 s3api get-object --bucket "$bucket" --key "$key" /tmp/unsigned.txt >/dev/null 2>/tmp/unsigned.err; then
+                      echo 'ERROR: anonymous object read unexpectedly succeeded'; exit 1
+                    fi
+                    grep -Eiq 'AccessDenied|Forbidden|\(403\)' /tmp/unsigned.err || { echo 'Anonymous read rejection could not be verified'; exit 1; }
+                    echo 'Anonymous read denied.'
+                    s3 runtime delete-object --bucket "$bucket" --key "$key" >/dev/null
+                    [[ $(s3 runtime list-objects-v2 --bucket "$bucket" --prefix "$key" --query KeyCount --output text) == 0 ]]
+                    echo 'Application credentials: delete OK.'
+                    cleanup_versions
+                    trap - EXIT
+                    echo 'Probe object versions removed.'
+                    echo 'OBJECT_STORAGE_CONNECTIVITY_OK'
+                volumeMounts:
+                  - name: credentials
+                    mountPath: /probe
+                    readOnly: true
+            volumes:
+              - name: credentials
+                secret:
+                  secretName: s3-probe
+          MANIFEST
+          phase=''
+          for attempt in $(seq 1 96); do
+            phase=$(kubectl --request-timeout=10s -n "$NS" get pod s3-connectivity -o jsonpath='{.status.phase}')
+            case "$phase" in Succeeded|Failed) break ;; esac
+            sleep 5
+          done
+          kubectl -n "$NS" logs s3-connectivity || true
+          if [[ "$phase" != Succeeded ]]; then
+            kubectl -n "$NS" get pod s3-connectivity -o wide || true
+            echo "S3 probe failed or timed out: $phase"
+            exit 1
+          fi
+          echo 'Application Object Storage verified.'
+
+      - name: Cleanup probe and restore original API filter
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [[ -z "${WORK:-}" || ! -d "$WORK" ]]; then exit 0; fi
+          rc=0
+          api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+          if [[ -f "$WORK/namespace-created" ]]; then
+            kubectl --request-timeout=30s delete namespace "$NS" --ignore-not-found --wait=true --timeout=90s || { echo '::error::Probe namespace cleanup failed; remove it manually.'; rc=1; }
+          fi
+          if [[ -f "$WORK/filter-patch-attempted" ]]; then
+            cluster=$(cat "$WORK/cluster-id")
+            original=$(jq -cS 'sort' "$WORK/original-filter.json")
+            updated=$(jq -cS 'sort' "$WORK/updated-filter.json")
+            restored=false
+            for attempt in 1 2 3; do
+              if current=$(api "$API/kubernetes/$cluster" | jq -ecS '.control_plane_ip_filter | arrays | sort'); then
+                if [[ "$current" == "$original" ]]; then restored=true; break; fi
+                if [[ "$current" != "$updated" ]]; then
+                  echo '::error::API filter changed outside this workflow; manual review required. Not overwriting concurrent changes.'
+                  break
+                fi
+                jq -c '{control_plane_ip_filter:.}' "$WORK/original-filter.json" > "$WORK/restore.json"
+                api -X PATCH -H 'Content-Type: application/json' --data-binary "@$WORK/restore.json" "$API/kubernetes/$cluster" >/dev/null || true
+              fi
+              sleep 5
+            done
+            if ! $restored; then
+              if current=$(api "$API/kubernetes/$cluster" | jq -ecS '.control_plane_ip_filter | arrays | sort') && [[ "$current" == "$original" ]]; then restored=true; fi
+            fi
+            if $restored; then echo 'Original Kubernetes API filter restored.'; else echo '::error::API filter restoration not verified. Inspect the cluster IP filter immediately.'; rc=1; fi
+          fi
+          rm -rf -- "$WORK"
+          exit "$rc"
