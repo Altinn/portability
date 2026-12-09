@@ -2,7 +2,7 @@
 name_prefix       = "altinn-corr-internal-poc"
 zone              = "fi-hel1"
 network_cidr      = "10.20.0.0/24"
-enable_postgresql = false
+enable_postgresql = true
 enable_kubernetes = false
 enable_valkey     = false
 
