@@ -3,7 +3,7 @@ name_prefix       = "altinn-corr-internal-poc"
 zone              = "fi-hel1"
 network_cidr      = "10.20.0.0/24"
 enable_postgresql = true
-enable_kubernetes = false
+enable_kubernetes = true
 enable_valkey     = false
 
 # Confirm plans and quota in the workspace before enabling these services.
