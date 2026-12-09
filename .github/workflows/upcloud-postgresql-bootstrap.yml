@@ -206,10 +206,11 @@ jobs:
                     test "$(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_extension WHERE extname IN ('uuid-ossp','hstore','pg_stat_statements','pgaudit');")" = 4 || { echo 'Run the PostgreSQL extension workflow first.'; exit 1; }
                     # Fixed application role, no administrative privileges. Password is provided as a GitHub secret.
                     # The SQL uses a SCRAM verifier, not the plaintext password. No rotation of existing users.
+                    # Kubernetes reduces double-dollar sequences in container args; use tagged SQL quoting.
                     psql -X -v ON_ERROR_STOP=1 <<'SQL'
                     BEGIN;
                     SELECT pg_advisory_xact_lock(1935762801);
-                    DO $$
+                    DO $bootstrap$
                     BEGIN
                       IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'correspondence_app' AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR NOT rolcanlogin)) THEN
                         RAISE EXCEPTION 'Existing application role has unexpected attributes; review manually';
@@ -217,7 +218,7 @@ jobs:
                       IF EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname='correspondence_app') THEN
                         RAISE EXCEPTION 'Existing application role has role memberships; review manually';
                       END IF;
-                    END $$;
+                    END $bootstrap$;
                     \set VERBOSITY terse
                     \set verifier `cat /probe/APP_VERIFIER`
                     SELECT format('CREATE ROLE correspondence_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', :'verifier')
