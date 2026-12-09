@@ -9,6 +9,11 @@ on:
         options: [check, apply]
         default: check
         required: true
+      cron_database:
+        description: Confirmed pg_cron database (only if hidden by the service; otherwise leave empty)
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -135,17 +140,22 @@ jobs:
         shell: bash
         env:
           MODE: ${{ inputs.mode }}
+          CRON_DATABASE: ${{ inputs.cron_database }}
         run: |
           set -euo pipefail
           umask 077
           printf '%s' "$MODE" > "$WORK/MODE"
+          if [[ -n "$CRON_DATABASE" && ! "$CRON_DATABASE" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$ ]]; then
+            echo 'Invalid cron_database input.'; exit 1
+          fi
+          printf '%s' "$CRON_DATABASE" > "$WORK/CRON_DATABASE"
           touch "$WORK/namespace-created"
           kubectl --request-timeout=30s create namespace "$NS"
           kubectl -n "$NS" create secret generic pg-probe \
             --from-file=PGHOST="$WORK/PGHOST" --from-file=PGPORT="$WORK/PGPORT" \
             --from-file=PGUSER="$WORK/PGUSER" --from-file=PGDATABASE="$WORK/PGDATABASE" \
             --from-file=PGPASSWORD="$WORK/PGPASSWORD" --from-file=ca.crt="$WORK/ca.crt" \
-            --from-file=MODE="$WORK/MODE"
+            --from-file=MODE="$WORK/MODE" --from-file=CRON_DATABASE="$WORK/CRON_DATABASE"
           rm -f "$WORK/PGPASSWORD"
           kubectl -n "$NS" create -f - <<'MANIFEST'
           apiVersion: v1
@@ -193,21 +203,46 @@ jobs:
                     psql -X -v ON_ERROR_STOP=1 -c "SELECT name, default_version, installed_version FROM pg_available_extensions WHERE name IN ('uuid-ossp','hstore','pg_stat_statements','pgaudit','pg_cron') ORDER BY name;"
                     available=$(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM pg_available_extensions WHERE name IN ('uuid-ossp','hstore','pg_stat_statements','pgaudit','pg_cron');")
                     test "$available" = 5 || { echo 'Missing required extension package.'; exit 1; }
-                    preload=$(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT current_setting('shared_preload_libraries');")
-                    echo "Shared preload libraries: $preload"
-                    for lib in pg_stat_statements pgaudit pg_cron; do
-                      if ! printf '%s' "$preload" | tr ',' '\n' | sed 's/^[[:space:]" ]*//;s/[[:space:]" ]*$//' | grep -Fxq "$lib"; then
-                        echo "Missing preload: $lib. Check managed service properties; do not use ALTER SYSTEM."
-                        exit 1
+                    # pg_settings omits settings not visible to managed database users.
+                    # Do not query restricted GUCs via SHOW or current_setting().
+                    preload=$(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT setting FROM pg_settings WHERE name = 'shared_preload_libraries';")
+                    if [ -z "$preload" ]; then
+                      echo 'WARNING: shared_preload_libraries is not visible; preload verification deferred to installation/runtime checks.'
+                    else
+                      echo "Shared preload libraries: $preload"
+                      for lib in pg_stat_statements pgaudit pg_cron; do
+                        if ! printf '%s' "$preload" | tr ',' '\n' | sed 's/^[[:space:]" ]*//;s/[[:space:]" ]*$//' | grep -Fxq "$lib"; then
+                          echo "WARNING: Missing preload: $lib. Check managed service properties; do not use ALTER SYSTEM."
+                          if [ "$mode" = apply ]; then exit 1; fi
+                        fi
+                      done
+                    fi
+                    cron_db=$(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT setting FROM pg_settings WHERE name = 'cron.database_name';")
+                    confirmed_cron_db=$(cat /probe/CRON_DATABASE)
+                    if [ -n "$cron_db" ] && [ -n "$confirmed_cron_db" ] && [ "$cron_db" != "$confirmed_cron_db" ]; then
+                      echo 'Supplied cron_database disagrees with the visible server setting; aborting.'
+                      exit 1
+                    fi
+                    if [ -z "$cron_db" ]; then
+                      if [ -n "$confirmed_cron_db" ]; then
+                        cron_db="$confirmed_cron_db"
+                        echo 'Using operator-confirmed pg_cron database; SQL setting is not visible.'
+                      else
+                        echo 'WARNING: cron.database_name is not visible or pg_cron is not loaded.'
+                        echo 'Confirm the pg_cron target database with UpCloud before apply; do not guess.'
                       fi
-                    done
-                    cron_db=$(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT current_setting('cron.database_name', true);")
-                    case "$cron_db" in defaultdb|postgres|correspondence) ;; *) echo 'Unexpected or missing cron.database_name; review with UpCloud.'; exit 1 ;; esac
-                    echo "pg_cron target database: $cron_db"
-                    PGDATABASE="$cron_db" psql -X -v ON_ERROR_STOP=1 -c "SELECT current_database(), default_version, installed_version FROM pg_available_extensions WHERE name = 'pg_cron';"
+                    fi
+                    if [ -n "$cron_db" ]; then
+                      echo "pg_cron target database: $cron_db"
+                      PGDATABASE="$cron_db" psql -X -v ON_ERROR_STOP=1 -c "SELECT current_database(), default_version, installed_version FROM pg_available_extensions WHERE name = 'pg_cron';"
+                    fi
                     if [ "$mode" = check ]; then
                       echo 'POSTGRESQL_EXTENSION_PREFLIGHT_OK (no changes)'
                       exit 0
+                    fi
+                    if [ -z "$cron_db" ]; then
+                      echo 'Apply blocked: pg_cron database not confirmed. Supply cron_database after verification.'
+                      exit 1
                     fi
                     psql -X -v ON_ERROR_STOP=1 <<'SQL'
                     BEGIN;
@@ -216,6 +251,9 @@ jobs:
                     CREATE EXTENSION IF NOT EXISTS hstore;
                     CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
                     CREATE EXTENSION IF NOT EXISTS pgaudit;
+                    SELECT format('SELECT count(*) FROM %I.pg_stat_statements', n.nspname)
+                      FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+                      WHERE e.extname = 'pg_stat_statements' \gexec
                     COMMIT;
                     SELECT extname, extversion FROM pg_extension WHERE extname IN ('uuid-ossp','hstore','pg_stat_statements','pgaudit') ORDER BY extname;
                     SQL
