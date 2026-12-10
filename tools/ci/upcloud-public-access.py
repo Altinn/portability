@@ -1,0 +1,227 @@
+"""Validate public-access inputs, protect the isolated plan, and verify live LB policy.
+No application credentials or HTTP response bodies are printed.
+"""
+import base64
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import uuid
+
+DENIED = b"CORRESPONDENCE_POC_ACCESS_DENIED"
+ADDRESS = "kubernetes_service_v1.public[0]"
+SERVICE = "correspondence-public"
+ANNOTATION = "service.beta.kubernetes.io/upcloud-load-balancer-id"
+HOST_PATTERN = re.compile(r"lb-([0-9a-f]{32})-[0-9]+\.upcloudlb\.com")
+
+
+def fail(message):
+    raise SystemExit(message)
+
+
+def approved_cidrs(raw):
+    values = [x.strip() for x in raw.split(",") if x.strip()]
+    if not 1 <= len(values) <= 10:
+        fail("Set UPCLOUD_PUBLIC_ALLOWED_CIDRS to 1-10 comma-separated public IPv4 /32 addresses.")
+    result = []
+    for value in values:
+        try:
+            net = ipaddress.IPv4Network(value, strict=True)
+        except ValueError:
+            fail("Allowlist must contain valid public IPv4 /32 CIDRs.")
+        ip = net.network_address
+        if net.prefixlen != 32 or not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_unspecified:
+            fail("Only globally routable unicast IPv4 /32 addresses are permitted.")
+        if str(net) not in result:
+            result.append(str(net))
+    return sorted(result)
+
+
+def prepare():
+    work = Path(os.environ["WORK"])
+    action = os.environ["TF_ACTION"]
+    # Verify uses the deployed state allowlist, not a changed GitHub variable.
+    allow = [] if action in ("destroy", "verify") else approved_cidrs(os.environ.get("ALLOWED_CIDRS", ""))
+    data = {"kubeconfig_path": os.environ["KUBECONFIG"], "cluster_id": (work / "cluster-id").read_text().strip(),
+            "enable_public_access": action in ("plan", "apply"), "allowed_cidrs": allow}
+    (work / "public.tfvars.json").write_text(json.dumps(data))
+    print(f"Public access input validated; {len(allow)} approved IPv4 addresses for this plan.")
+
+
+def guard_plan():
+    plan = json.load(sys.stdin)
+    action = os.environ["TF_ACTION"]
+    allowed = {("no-op",), ("delete",)} if action == "destroy" else {("no-op",), ("create",), ("update",)}
+    for r in plan.get("resource_changes", []):
+        if r.get("mode") != "managed" or r.get("address") != ADDRESS or tuple(r["change"]["actions"]) not in allowed:
+            fail("Blocked unexpected resource or action in public-access plan.")
+    print("PUBLIC_PLAN_SCOPE_OK")
+
+
+def call(args, timeout=40):
+    return subprocess.run(args, capture_output=True, timeout=timeout, check=True).stdout
+
+
+def service():
+    return json.loads(call(["kubectl", "-n", "correspondence", "get", "service", SERVICE, "-o", "json"]))
+
+
+def api_lb(lb_id):
+    # Token is not logged. No stderr or response is forwarded on failure.
+    return json.loads(call(["curl", "--fail", "--silent", "--show-error", "--max-time", "30",
+        "-H", "Authorization: Bearer " + os.environ["UPCLOUD_TOKEN"],
+        os.environ["API"] + "/load-balancer/" + lb_id]))
+
+
+def normalized_rule(rule):
+    # Compare policy semantics, not timestamps or optional default flags.
+    matchers = []
+    for m in rule["matchers"]:
+        t = m["type"]
+        p = m["match_" + t]
+        if t == "src_ip":
+            v = str(ipaddress.ip_network(p["value"], strict=False))
+            details = (v,)
+        elif t == "path":
+            details = (p["method"], p["value"], p.get("ignore_case", False))
+        elif t == "http_method":
+            details = (p["value"],)
+        else:
+            fail("Unexpected LB rule matcher type.")
+        matchers.append((t, m.get("inverse", False), details))
+    actions = []
+    for a in rule["actions"]:
+        if a["type"] != "http_return":
+            fail("Unexpected LB action type.")
+        p = a["action_http_return"]
+        actions.append((a["type"], int(p["status"]), p["content_type"], base64.b64decode(p["payload"], validate=True)))
+    return (rule["name"], int(rule["priority"]), rule.get("matching_condition", "and"), tuple(sorted(matchers)), tuple(actions))
+
+
+def policy_matches(lb, expected, hostname, lb_id):
+    if lb.get("uuid") != lb_id or lb.get("zone") != "fi-hel1" or lb.get("name") != "altinn-corr-poc-public":
+        return False
+    if lb.get("dns_name") != hostname or lb.get("operational_state") != "running":
+        return False
+    frontends = lb.get("frontends", [])
+    if len(frontends) != 1:
+        return False
+    f = frontends[0]
+    if f.get("name") != "https" or f.get("port") != 443 or f.get("mode") != "http" or f.get("default_backend") != "https":
+        return False
+    if {n.get("name") for n in f.get("networks", [])} != {"public-IPv4"} or not f.get("tls_configs"):
+        return False
+    if not any(n.get("name") == "public-IPv4" and n.get("type") == "public" and n.get("family") == "IPv4" for n in lb.get("networks", [])):
+        return False
+    return sorted(normalized_rule(r) for r in f.get("rules", [])) == sorted(normalized_rule(r) for r in expected)
+
+
+def request(host, path, method="GET"):
+    work = Path(os.environ["WORK"])
+    body = work / "http-response.bin"
+    body.unlink(missing_ok=True)
+    # Normal public CA and hostname validation. No redirects, auth, cookies, proxy or insecure flag.
+    result = subprocess.run(["curl", "-4", "--noproxy", "*", "--silent", "--show-error", "--max-time", "10",
+        "--max-filesize", "65536", "--output", str(body), "--write-out", "%{http_code}", "--request", method,
+        "https://" + host + path], capture_output=True, timeout=15)
+    code = result.stdout.decode(errors="replace").strip()
+    data = body.read_bytes() if body.exists() else b""
+    body.unlink(missing_ok=True)
+    if result.returncode:
+        return None, False
+    return int(code) if code.isdigit() else None, data.strip() == DENIED
+
+
+def verify():
+    work = Path(os.environ["WORK"])
+    expected = json.loads((work / "expected-rules.json").read_text())
+    allow = json.loads((work / "allowed.json").read_text())
+    if not expected or not allow:
+        fail("Public access state has no active policy.")
+    if approved_cidrs(",".join(allow)) != sorted(allow):
+        fail("State allowlist is invalid.")
+    svc = service()
+    if svc["spec"]["type"] != "LoadBalancer" or len(svc["spec"]["ports"]) != 1:
+        fail("Unexpected Kubernetes Service type or ports.")
+    port = svc["spec"]["ports"][0]
+    if port["port"] != 443 or str(port["targetPort"]) != "2525" or port["name"] != "https":
+        fail("Unexpected public service port mapping.")
+    selector = svc["spec"].get("selector", {})
+    if selector != {"app.kubernetes.io/managed-by": "terraform", "app.kubernetes.io/name": "correspondence"}:
+        fail("Unexpected public service selector.")
+    entries = svc.get("status", {}).get("loadBalancer", {}).get("ingress", [])
+    if len(entries) != 1:
+        fail("Expected one UpCloud hostname; check provisioning status.")
+    hostname = entries[0].get("hostname", "")
+    if not re.fullmatch(r"lb-[a-z0-9-]+\.upcloudlb\.com", hostname):
+        fail("Expected an UpCloud-generated hostname; no HTTP request sent.")
+    lb_id = svc.get("metadata", {}).get("annotations", {}).get(ANNOTATION)
+    if not lb_id:
+        m = HOST_PATTERN.fullmatch(hostname)
+        if not m:
+            fail("Unable to identify load balancer UUID from Service.")
+        lb_id = str(uuid.UUID(hex=m.group(1)))
+    try:
+        lb_id = str(uuid.UUID(lb_id))
+    except ValueError:
+        fail("Invalid load balancer ID.")
+    for attempt in range(36):
+        try:
+            if policy_matches(api_lb(lb_id), expected, hostname, lb_id):
+                break
+        except (subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            pass
+        if attempt == 35:
+            fail("PUBLIC_POLICY_NOT_VERIFIED. Do not use endpoint; review UpCloud or run destroy immediately.")
+        time.sleep(10)
+    print("PUBLIC_LB_POLICY_READBACK_OK")
+    runner = call(["curl", "-4", "--noproxy", "*", "--fail", "--silent", "--max-time", "15", "https://api.ipify.org"]).decode().strip()
+    runner_allowed = str(ipaddress.IPv4Address(runner)) + "/32" in allow
+    # Check TLS availability (certificate issuance can take a few minutes) and the actual denial body.
+    for attempt in range(36):
+        code, denied = request(hostname, "/healthz")
+        if runner_allowed and code == 200:
+            break
+        if not runner_allowed and code == 403 and denied:
+            break
+        if not runner_allowed and code is not None and 200 <= code < 400:
+            fail("UNAPPROVED_SOURCE_NOT_BLOCKED. Run destroy immediately and investigate.")
+        if attempt == 35:
+            fail("HTTPS or source-IP verification inconclusive; inspect LB and destroy if policy cannot be verified.")
+        time.sleep(10)
+    # A non-health route must be denied regardless of source.
+    code, denied = request(hostname, "/__poc_access_denied__")
+    if code != 403 or not denied:
+        fail("Non-health path rejection not verified. Run destroy and investigate.")
+    if runner_allowed:
+        if request(hostname, "/health")[0] != 200:
+            fail("External /health did not return HTTP 200.")
+        if request(hostname, "/healthz", "POST") != (403, True):
+            fail("Non-GET rejection not verified. Run destroy and investigate.")
+        print("EXTERNAL_HEALTH_OK (both paths; approved runner)")
+        print("EXTERNAL_NON_GET_DENIED")
+    else:
+        print("EXTERNAL_UNAPPROVED_SOURCE_DENIED (HTTP 403; verified policy marker)")
+        print("POSITIVE_HEALTH_TEST_REQUIRED_FROM_APPROVED_CLIENT")
+    print("EXTERNAL_NON_HEALTH_PATH_DENIED; TLS verified")
+    print("PUBLIC_HTTPS_URL=https://" + hostname)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write("## Correspondence public health endpoint\n\n")
+            f.write(f"- https://{hostname}/healthz\n- https://{hostname}/health\n")
+            f.write("- HTTPS certificate and LB policy verified.\n")
+            f.write("- Approved runner health checks passed.\n" if runner_allowed else "- Unapproved runner rejected; test both health paths from an approved workstation.\n")
+            f.write("- Other paths and non-GET requests are denied by policy. No business API access.\n")
+
+
+if __name__ == "__main__":
+    actions = {"prepare": prepare, "guard-plan": guard_plan, "verify": verify}
+    try:
+        actions[sys.argv[1]]()
+    except (subprocess.SubprocessError, ValueError, KeyError, TypeError, OSError):
+        fail("Public access operation failed; no raw command output or response bodies logged. Review the service and LB; destroy if policy is not verified.")
