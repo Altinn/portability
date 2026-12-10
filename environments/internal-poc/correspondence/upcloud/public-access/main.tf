@@ -91,7 +91,6 @@ resource "kubernetes_service_v1" "public" {
   wait_for_load_balancer = true
   timeouts {
     create = "20m"
-    delete = "20m"
   }
   lifecycle {
     precondition {
