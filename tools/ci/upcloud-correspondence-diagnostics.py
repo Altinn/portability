@@ -1,5 +1,9 @@
 """Read-only diagnostics: raw logs and API payloads are never emitted or persisted."""
 import json
+import http.client
+import ipaddress
+import socket
+import time
 import re
 import subprocess
 import sys
@@ -35,6 +39,93 @@ RULES = {
     "HTTP_HOST_STARTED": r"Now listening on:|Application started\. Press Ctrl\+C",
 }
 SQLSTATES = {"42501":"insufficient_privilege", "28P01":"invalid_password", "28000":"invalid_authorization", "3D000":"invalid_catalog", "3F000":"invalid_schema", "42P01":"undefined_table", "42704":"undefined_object", "42883":"undefined_function", "0A000":"feature_not_supported", "55000":"object_not_in_prerequisite_state", "58P01":"undefined_file", "08001":"unable_to_connect", "08006":"connection_failure", "53300":"too_many_connections", "57014":"query_canceled", "23505":"unique_violation", "42P07":"duplicate_table", "42710":"duplicate_object", "25P02":"failed_transaction", "25006":"read_only_transaction"}
+
+
+# More specific fixed signatures for HTTP request pipeline failures.
+RULES.update({
+    "HTTP_REQUEST_PIPELINE_EXCEPTION": r"An unhandled exception has occurred while executing the request|An unhandled exception was thrown by the application|ExceptionHandlerMiddleware|DeveloperExceptionPageMiddleware",
+    "INVALID_OPERATION_EXCEPTION": r"\bInvalidOperationException\b",
+    "NULL_REFERENCE_EXCEPTION": r"\bNullReferenceException\b",
+    "ARGUMENT_EXCEPTION": r"\bArgument(?:Null|OutOfRange)?Exception\b",
+    "FORMAT_EXCEPTION": r"\b(?:FormatException|UriFormatException|JsonException)\b",
+    "NOT_SUPPORTED_EXCEPTION": r"\bNotSupportedException\b",
+    "HTTP_REQUEST_EXCEPTION": r"\bHttpRequestException\b",
+    "TIMEOUT_EXCEPTION": r"\b(?:TimeoutException|TaskCanceledException)\b",
+    "CRYPTOGRAPHIC_EXCEPTION": r"\bCryptographicException\b",
+    "TYPE_LOAD_EXCEPTION": r"\b(?:TypeLoadException|FileLoadException|MissingMethodException)\b",
+    "DEPENDENCY_INJECTION": r"Unable to resolve service for type|No service for type|Cannot resolve scoped service|Cannot consume scoped service|ServiceProviderEngineScope|ActivatorUtilities",
+    "OPTIONS_VALIDATION": r"OptionsValidationException|OptionsFactory|OptionsMonitor|OptionsManager",
+    "AUTHENTICATION_PIPELINE": r"AuthenticationMiddleware|AuthenticationHandler|JwtBearerHandler|No authenticationScheme was specified|No DefaultChallengeScheme|IdentityModel",
+    "AUTHORIZATION_PIPELINE": r"AuthorizationMiddleware|AuthorizationPolicy|AuthorizationService",
+    "CONTROLLER_ACTIVATION": r"ControllerFactoryProvider|ControllerActivator|ControllerActionInvoker|ControllerActionInvokerProvider",
+    "HEALTH_CONTROLLER": r"\bHealthController\b",
+    "HEALTH_CHECK_MIDDLEWARE": r"HealthCheckMiddleware|HealthCheckService|HealthCheckRegistration",
+    "HTTP_ROUTING": r"EndpointRoutingMiddleware|EndpointMiddleware|AmbiguousMatchException|MatcherPolicy",
+    "HTTP_HOST_FILTERING": r"HostFilteringMiddleware|Invalid Hostname|Host is not allowed",
+    "HTTPS_REDIRECTION": r"HttpsRedirectionMiddleware|Failed to determine the https port",
+    "MASKINPORTEN_COMPONENT": r"Maskinporten(?:Client|Service|Settings|TokenProvider)|Altinn\.ApiClients\.Maskinporten",
+    "AZURE_BLOB_COMPONENT": r"Azure\.Storage\.Blobs|BlobServiceClient|BlobContainerClient",
+    "S3_COMPONENT": r"Amazon\.S3|S3AttachmentStorage",
+    "REDIS_COMPONENT": r"StackExchange\.Redis|RedisCache|RedisXmlRepository",
+    "HANGFIRE_COMPONENT": r"Hangfire\.",
+    "POSTGRES_COMPONENT": r"Npgsql\.|Microsoft\.EntityFrameworkCore",
+    "HTTP_401_OR_403_DEPENDENCY": r"(?:status code|statuscode|response status code)[^\r\n]{0,30}\b(?:401|403)\b",
+    "CONNECTION_STRING_FORMAT": r"Format of the initialization string|Keyword not supported|Invalid connection string|ConnectionString property has not been initialized",
+    "MISSING_CONFIGURATION": r"(?:configuration|setting|option)[^\r\n]{0,100}(?:required|missing|not configured|must be provided)",
+})
+
+
+def probe_http(name, pod):
+    # Port-forward only to the named pod and localhost. No response headers,
+    # bodies, redirect targets, URLs from logs or kubectl stderr are printed.
+    # These GETs are limited to known health paths and one intentionally unmatched path.
+    cs = next((c for c in pod.get("status", {}).get("containerStatuses", []) if c.get("name") == CONTAINER), {})
+    if "running" not in cs.get("state", {}):
+        print("  HTTP checks: skipped (container not running)")
+        return
+    try:
+        ip = ipaddress.ip_address(pod.get("status", {}).get("podIP", ""))
+    except ValueError:
+        print("  HTTP checks: skipped (invalid pod IP)")
+        return
+    host = f"[{ip}]:2525" if ip.version == 6 else f"{ip}:2525"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    proc = subprocess.Popen(["kubectl", "-n", NS, "port-forward", "--address=127.0.0.1", "pod/" + name, f"{port}:2525"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def check(path, host_header):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        try:
+            conn.request("GET", path, headers={"Host": host_header, "User-Agent": "kube-probe/1.36", "Accept": "*/*", "Connection": "close"})
+            return str(conn.getresponse().status)
+        except (OSError, http.client.HTTPException):
+            return "unavailable"
+        finally:
+            conn.close()
+    try:
+        status = "unavailable"
+        for _ in range(6):
+            if proc.poll() is not None:
+                break
+            status = check("/healthz", host)
+            if status != "unavailable":
+                break
+            time.sleep(1)
+        print("  HTTP /healthz (pod Host): " + status)
+        if status != "unavailable":
+            print("  HTTP /health (pod Host): " + check("/health", host))
+            print("  HTTP /healthz (localhost Host): " + check("/healthz", "localhost:2525"))
+            print("  HTTP unmatched path (pod Host): " + check("/_portability_diagnostics_unmatched", host))
+        else:
+            print("  Additional HTTP checks skipped (port-forward or app unavailable)")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 def safe_reason(value):
@@ -124,6 +215,7 @@ def main():
                 print(f"  Event: {reason}; count={num(event.get('count', 1))}" + ("; " + ", ".join(markers) if markers else ""))
         else:
             print("  Pod events unavailable.")
+        probe_http(name, pod)
         for label, previous in (("Current logs", False), ("Previous logs", True)):
             args = ["logs", name, "-c", CONTAINER, "--tail=1000", "--limit-bytes=524288"]
             if previous: args.append("--previous")
@@ -132,7 +224,7 @@ def main():
                 print(f"  {label}: unavailable (no raw error emitted)")
             else:
                 report_text(label, log.stdout)
-    print("DIAGNOSTICS_COMPLETE (classification only; no raw logs or secrets emitted)")
+    print("DIAGNOSTICS_COMPLETE (v3: HTTP status and fixed classifications only; no raw logs or secrets emitted)")
     return 0
 
 
