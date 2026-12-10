@@ -1,0 +1,222 @@
+name: UpCloud - Valkey Connectivity
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialize against the existing UpCloud Terraform workflow.
+concurrency:
+  group: upcloud-correspondence-poc
+  cancel-in-progress: false
+
+jobs:
+  connectivity:
+    runs-on: ubuntu-24.04
+    environment: upcloud-poc
+    timeout-minutes: 25
+    env:
+      UPCLOUD_TOKEN: ${{ secrets.UPCLOUD_TOKEN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.UPCLOUD_S3_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.UPCLOUD_S3_SECRET_KEY }}
+      AWS_DEFAULT_REGION: ${{ vars.UPCLOUD_S3_REGION }}
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      S3_ENDPOINT: ${{ vars.UPCLOUD_S3_ENDPOINT }}
+      S3_BUCKET: ${{ vars.UPCLOUD_TFSTATE_BUCKET }}
+      STATE_KEY: correspondence/poc/terraform.tfstate
+      API: https://api.upcloud.com/1.3
+      NS: corr-vk-probe-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Initialize temporary workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/upcloud-connectivity.XXXXXXXX")
+          printf 'WORK=%s\nKUBECONFIG=%s/kubeconfig\n' "$work" "$work" >> "$GITHUB_ENV"
+
+      - name: Discover deployed resources and get temporary local credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$WORK"
+          command -v kubectl >/dev/null
+          command -v jq >/dev/null
+          command -v aws >/dev/null
+          test -n "$UPCLOUD_TOKEN"
+          [[ "$S3_ENDPOINT" =~ ^https://[a-z0-9-]+\.upcloudobjects\.com$ ]]
+          api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+          # Read only: do not print, upload or retain the state file.
+          aws s3 cp "s3://$S3_BUCKET/$STATE_KEY" "$WORK/state.json" --endpoint-url "$S3_ENDPOINT" --only-show-errors
+          jq -er '.outputs.kubernetes_cluster_id.value | strings | select(length>0)' "$WORK/state.json" > "$WORK/cluster-id"
+          jq -er '.outputs.valkey_id.value | strings | select(length>0)' "$WORK/state.json" > "$WORK/valkey-id"
+          rm -f "$WORK/state.json"
+          cluster=$(cat "$WORK/cluster-id")
+          vk=$(cat "$WORK/valkey-id")
+          [[ "$cluster" =~ ^[0-9a-fA-F-]{36}$ && "$vk" =~ ^[0-9a-fA-F-]{36}$ ]]
+          api "$API/kubernetes/$cluster" > "$WORK/cluster.json"
+          jq -e '.name == "altinn-corr-internal-poc-k8s" and .state == "running" and .private_node_groups == true' "$WORK/cluster.json" >/dev/null
+          jq -e '.control_plane_ip_filter | arrays' "$WORK/cluster.json" > "$WORK/original-filter.json"
+          api "$API/kubernetes/$cluster/kubeconfig" | jq -er '.kubeconfig | strings | select(length>0)' > "$KUBECONFIG"
+          chmod 600 "$KUBECONFIG"
+          api "$API/database/$vk" > "$WORK/valkey-service.json"
+          api "$API/database/$vk/users/correspondence_app" > "$WORK/valkey-user.json"
+          python3 tools/ci/upcloud-valkey-config.py
+          rm -f "$WORK/valkey-service.json" "$WORK/valkey-user.json"
+          echo 'Resource discovery and credential retrieval successful.'
+
+      - name: Temporarily allow runner IPv4 address
+        shell: bash
+        run: |
+          set -euo pipefail
+          api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+          cluster=$(cat "$WORK/cluster-id")
+          ip=$(curl -4 --fail --silent --show-error --max-time 15 https://api.ipify.org)
+          python3 - "$ip" "$WORK" <<'PY'
+          import ipaddress,json,sys,pathlib
+          ip=ipaddress.IPv4Address(sys.argv[1]); work=pathlib.Path(sys.argv[2])
+          if not ip.is_global: raise SystemExit('Runner IPv4 is not globally routable')
+          original=json.loads((work/'original-filter.json').read_text())
+          if not all(isinstance(x,str) for x in original): raise SystemExit('Unexpected filter format')
+          networks=[ipaddress.ip_network(x,strict=False) for x in original]
+          if any(n.prefixlen==0 for n in networks): raise SystemExit('Existing filter allows all addresses; review it first')
+          updated=original if any(ip.version==n.version and ip in n for n in networks) else original+[f'{ip}/32']
+          (work/'updated-filter.json').write_text(json.dumps(updated))
+          (work/'patch.json').write_text(json.dumps({'control_plane_ip_filter':updated}))
+          PY
+          if [[ $(jq -cS 'sort' "$WORK/original-filter.json") != $(jq -cS 'sort' "$WORK/updated-filter.json") ]]; then
+            # Save marker before PATCH, in case the response is lost.
+            touch "$WORK/filter-patch-attempted"
+            api -X PATCH -H 'Content-Type: application/json' --data-binary "@$WORK/patch.json" "$API/kubernetes/$cluster" > /dev/null
+            echo 'Runner IPv4 temporarily added to Kubernetes API filter.'
+          else
+            echo 'Runner already covered by existing API filter.'
+          fi
+
+      - name: Verify Kubernetes API and worker nodes
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 24); do
+            if kubectl --request-timeout=10s get nodes -o json > "$WORK/nodes.json" 2>/dev/null; then break; fi
+            if [[ "$attempt" == 24 ]]; then echo 'Kubernetes API unreachable; check filter propagation and runner egress IP.'; exit 1; fi
+            sleep 5
+          done
+          kubectl wait --for=condition=Ready nodes --all --timeout=120s
+          kubectl get nodes -o wide
+          kubectl get nodes -o json | jq -e '[.items[] | select(any(.status.conditions[]; .type=="Ready" and .status=="True"))] | length>=2' >/dev/null
+          kubectl get storageclass
+          echo 'Kubernetes API reachable; at least two worker nodes Ready.'
+
+      - name: Run Valkey connectivity probe inside Kubernetes
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl --request-timeout=30s create namespace "$NS"
+          touch "$WORK/namespace-created"
+          kubectl -n "$NS" create secret generic vk-probe \
+            --from-file=VK_HOST="$WORK/VK_HOST" --from-file=VK_PORT="$WORK/VK_PORT" \
+            --from-file=VK_USER="$WORK/VK_USER" --from-file=VK_PASSWORD="$WORK/VK_PASSWORD"
+          rm -f "$WORK/VK_PASSWORD" "$WORK/redis-connection"
+          kubectl -n "$NS" create configmap vk-probe-code --from-file=probe.py=tools/ci/upcloud-valkey-probe.py
+          kubectl -n "$NS" create -f - <<'MANIFEST'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: valkey-connectivity
+          spec:
+            restartPolicy: Never
+            activeDeadlineSeconds: 180
+            automountServiceAccountToken: false
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 10001
+              seccompProfile:
+                type: RuntimeDefault
+            containers:
+              - name: probe
+                image: python:3.12-slim-bookworm
+                imagePullPolicy: IfNotPresent
+                command: ["python3", "/code/probe.py"]
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 32Mi
+                  limits:
+                    cpu: 250m
+                    memory: 128Mi
+                volumeMounts:
+                  - name: credentials
+                    mountPath: /probe
+                    readOnly: true
+                  - name: code
+                    mountPath: /code
+                    readOnly: true
+            volumes:
+              - name: credentials
+                secret:
+                  secretName: vk-probe
+              - name: code
+                configMap:
+                  name: vk-probe-code
+          MANIFEST
+          phase=''
+          for attempt in $(seq 1 48); do
+            phase=$(kubectl --request-timeout=10s -n "$NS" get pod valkey-connectivity -o jsonpath='{.status.phase}')
+            case "$phase" in Succeeded|Failed) break ;; esac
+            sleep 5
+          done
+          kubectl -n "$NS" logs valkey-connectivity
+          if [[ "$phase" != Succeeded ]]; then
+            kubectl -n "$NS" get pod valkey-connectivity -o wide || true
+            echo "Valkey probe failed or timed out: $phase"
+            exit 1
+          fi
+          echo 'Valkey connectivity verified.'
+
+      - name: Cleanup probe and restore original API filter
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [[ -z "${WORK:-}" || ! -d "$WORK" ]]; then exit 0; fi
+          rc=0
+          api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+          if [[ -f "$WORK/namespace-created" ]]; then
+            kubectl --request-timeout=30s delete namespace "$NS" --ignore-not-found --wait=true --timeout=90s || { echo '::error::Probe namespace cleanup failed; remove it manually.'; rc=1; }
+          fi
+          if [[ -f "$WORK/filter-patch-attempted" ]]; then
+            cluster=$(cat "$WORK/cluster-id")
+            original=$(jq -cS 'sort' "$WORK/original-filter.json")
+            updated=$(jq -cS 'sort' "$WORK/updated-filter.json")
+            restored=false
+            for attempt in 1 2 3; do
+              if current=$(api "$API/kubernetes/$cluster" | jq -ecS '.control_plane_ip_filter | arrays | sort'); then
+                if [[ "$current" == "$original" ]]; then restored=true; break; fi
+                if [[ "$current" != "$updated" ]]; then
+                  echo '::error::API filter changed outside this workflow; manual review required. Not overwriting concurrent changes.'
+                  break
+                fi
+                jq -c '{control_plane_ip_filter:.}' "$WORK/original-filter.json" > "$WORK/restore.json"
+                api -X PATCH -H 'Content-Type: application/json' --data-binary "@$WORK/restore.json" "$API/kubernetes/$cluster" >/dev/null || true
+              fi
+              sleep 5
+            done
+            if ! $restored; then
+              if current=$(api "$API/kubernetes/$cluster" | jq -ecS '.control_plane_ip_filter | arrays | sort') && [[ "$current" == "$original" ]]; then restored=true; fi
+            fi
+            if $restored; then echo 'Original Kubernetes API filter restored.'; else echo '::error::API filter restoration not verified. Inspect the cluster IP filter immediately.'; rc=1; fi
+          fi
+          rm -rf -- "$WORK"
+          exit "$rc"
