@@ -5,7 +5,7 @@ network_cidr          = "10.20.0.0/24"
 enable_postgresql     = true
 enable_kubernetes     = true
 enable_object_storage = true
-enable_valkey         = false
+enable_valkey         = true
 
 # Confirm plans and quota in the workspace before enabling these services.
 postgresql_version     = "17"
