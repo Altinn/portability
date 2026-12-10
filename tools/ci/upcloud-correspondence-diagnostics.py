@@ -75,6 +75,78 @@ RULES.update({
 })
 
 
+
+# Fixed known exception-message fragments: never emit the matched text, URLs,
+# arbitrary option names, exception messages, or stack traces.
+DETAIL_RULES = {
+    "JWT_MISSING_AUTHORITY_OR_METADATA": r"(?:Authority or MetadataAddress|MetadataAddress or Authority).{0,100}(?:must be provided|must be set|is required)|(?:Provide|specify).{0,80}(?:Authority or MetadataAddress|MetadataAddress or Authority)",
+    "JWT_HTTPS_METADATA_REQUIRED": r"(?:MetadataAddress or Authority|Authority or MetadataAddress).{0,100}(?:must use HTTPS|must be HTTPS)|RequireHttpsMetadata.{0,100}(?:HTTPS|development)",
+    "JWT_MISSING_CONFIGURATION_MANAGER": r"(?:ConfigurationManager|configuration manager).{0,100}(?:must be provided|must be set|is required)",
+    "JWT_METADATA_FETCH_FAILED": r"IDX20803|IDX20804|IDX20807|IDX20806|IDX20809",
+    "AUTH_MISSING_DEFAULT_SCHEME": r"No authenticationScheme was specified|no DefaultChallengeScheme|no DefaultAuthenticateScheme",
+    "AUTH_HANDLER_NOT_REGISTERED": r"No authentication handler is registered|No sign-in authentication handlers are registered",
+    "AUTH_DUPLICATE_SCHEME": r"Scheme already exists",
+    "OPTIONS_VALIDATION_EXCEPTION_TYPE": r"\bOptionsValidationException\b",
+    "OPTIONS_REQUIRED_FIELD": r"DataAnnotation validation failed|The .{1,100} field is required|validation failed for .{1,100} with error",
+    "DI_SERVICE_NOT_REGISTERED": r"Unable to resolve service for type|No service for type.{0,200}has been registered",
+    "DI_SCOPED_FROM_ROOT": r"Cannot resolve scoped service|Cannot consume scoped service",
+    "HANGFIRE_STORAGE_NOT_INITIALIZED": r"JobStorage\.Current property value has not been initialized|JobStorage instance has not been initialized|JobStorage has not been initialized",
+    "HANGFIRE_SERVICES_NOT_REGISTERED": r"Hangfire service has not been added|(?:AddHangfire|AddHangfireServer).{0,100}(?:must be called|must be registered|call first)",
+    "HANGFIRE_DASHBOARD_AUTH": r"Hangfire\.Dashboard\.[^\r\n]{0,180}(?:Authorization|Authentication|Middleware)",
+    "HANGFIRE_POSTGRES_STORAGE": r"Hangfire\.PostgreSql\.|PostgreSqlStorageException",
+    "JWT_POSTCONFIGURE_FRAME": r"JwtBearerPostConfigureOptions\.PostConfigure",
+    "AUTH_OPTIONS_FACTORY_FRAME": r"OptionsFactory`1\.Create|OptionsFactory.*\.Create",
+    "AUTH_JWT_HANDLER_FRAME": r"JwtBearerHandler|JwtBearerOptions",
+    "AUTH_ALTINN_HANDLER_FRAME": r"Altinn\.[\w.]{0,180}(?:AuthenticationHandler|AuthenticationOptions)",
+    "MASKINPORTEN_OPTIONS_FRAME": r"Maskinporten(?:Settings|Options|ClientOptions|ClientConfiguration)",
+    "ALTINN_ID_PROVIDER_OPTIONS_FRAME": r"AltinnIdProvider(?:Settings|Options)",
+    "HANGFIRE_FRAME": r"Hangfire\.(?:AspNetCore|Dashboard|PostgreSql|BackgroundJob|JobStorage|Storage|Server)",
+}
+
+
+def details(text):
+    return [k for k, pattern in DETAIL_RULES.items() if re.search(pattern, text, re.I)]
+
+
+def report_details(label, text):
+    hits = details(text)
+    print(f"  {label} specific signatures: " + (", ".join(hits) if hits else "no known signature"))
+    # Preserve proximity of exception type and specific signatures without
+    # outputting message text. Group by recognized exception header only.
+    header = re.compile(r"(?m)^\s*(?:--->\s*)?(?:[A-Za-z_][\w`+]*\.)*(?P<kind>InvalidOperationException|OptionsValidationException|ArgumentNullException|ArgumentException|ConfigurationErrorsException|AuthenticationException|HttpRequestException|NpgsqlException|PostgresException|RedisConnectionException|JobStorageException):")
+    matches = list(header.finditer(text))
+    seen = set()
+    for i, m in enumerate(matches):
+        end = min(matches[i+1].start() if i+1 < len(matches) else len(text), m.start()+10000)
+        sig = tuple(details(text[m.start():end]))
+        key = (m.group('kind'), sig)
+        if key in seen: continue
+        seen.add(key)
+        if len(seen)>12: break
+        print(f"  {label} exception block: {key[0]}; " + (", ".join(sig) if sig else "no known specific signature"))
+
+
+def probe_config_profile(name, pod):
+    cs = next((c for c in pod.get("status", {}).get("containerStatuses", []) if c.get("name") == CONTAINER), {})
+    if "running" not in cs.get("state", {}):
+        print("  Profile check: skipped (container not running)")
+        return
+    # No shell trace or environment dump. Only fixed markers are emitted by
+    # the shell; all output is captured, then matched against an allowlist.
+    script = r"""if [ "${ASPNETCORE_ENVIRONMENT:-}" = ScalewayPoc ]; then echo PROFILE_EXPECTED; else echo PROFILE_OTHER; fi
+if [ -n "${DOTNET_ENVIRONMENT:-}" ]; then if [ "$DOTNET_ENVIRONMENT" = ScalewayPoc ]; then echo DOTNET_PROFILE_EXPECTED; else echo DOTNET_PROFILE_OTHER; fi; else echo DOTNET_PROFILE_UNSET; fi
+if [ -s /app/appsettings.ScalewayPoc.json ]; then echo PROFILE_FILE_PRESENT; else echo PROFILE_FILE_NOT_FOUND; fi
+if [ -s /app/appsettings.json ]; then echo BASE_FILE_PRESENT; else echo BASE_FILE_NOT_FOUND; fi
+if [ -s /app/certs/postgresql-ca.pem ]; then echo CA_FILE_PRESENT; else echo CA_FILE_NOT_FOUND; fi"""
+    r = kubectl("exec", name, "-c", CONTAINER, "--", "/bin/sh", "-c", script)
+    if r.returncode:
+        print("  Profile check: unavailable (shell missing, exec denied, or container restarted)")
+        return
+    allowed = {"PROFILE_EXPECTED", "PROFILE_OTHER", "DOTNET_PROFILE_EXPECTED", "DOTNET_PROFILE_OTHER", "DOTNET_PROFILE_UNSET", "PROFILE_FILE_PRESENT", "PROFILE_FILE_NOT_FOUND", "BASE_FILE_PRESENT", "BASE_FILE_NOT_FOUND", "CA_FILE_PRESENT", "CA_FILE_NOT_FOUND"}
+    for marker in r.stdout.splitlines():
+        if marker in allowed: print("  Profile check: " + marker)
+
+
 def probe_http(name, pod):
     # Port-forward only to the named pod and localhost. No response headers,
     # bodies, redirect targets, URLs from logs or kubectl stderr are printed.
@@ -215,6 +287,7 @@ def main():
                 print(f"  Event: {reason}; count={num(event.get('count', 1))}" + ("; " + ", ".join(markers) if markers else ""))
         else:
             print("  Pod events unavailable.")
+        probe_config_profile(name, pod)
         probe_http(name, pod)
         for label, previous in (("Current logs", False), ("Previous logs", True)):
             args = ["logs", name, "-c", CONTAINER, "--tail=1000", "--limit-bytes=524288"]
@@ -224,7 +297,8 @@ def main():
                 print(f"  {label}: unavailable (no raw error emitted)")
             else:
                 report_text(label, log.stdout)
-    print("DIAGNOSTICS_COMPLETE (v3: HTTP status and fixed classifications only; no raw logs or secrets emitted)")
+                report_details(label, log.stdout)
+    print("DIAGNOSTICS_COMPLETE (v4: profile presence, HTTP status and fixed exception signatures only)")
     return 0
 
 
