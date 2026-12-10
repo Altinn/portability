@@ -1,0 +1,222 @@
+name: UpCloud - Correspondence Public Access
+'on':
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Plan, apply, verify or destroy public health endpoint
+        type: choice
+        options:
+        - plan
+        - apply
+        - verify
+        - destroy
+        default: plan
+      confirmation:
+        description: For apply/destroy type altinn-corr-internal-poc-public
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: upcloud-correspondence-poc
+  cancel-in-progress: false
+jobs:
+  public-access:
+    runs-on: ubuntu-24.04
+    environment: upcloud-poc
+    timeout-minutes: 60
+    env:
+      UPCLOUD_TOKEN: ${{ secrets.UPCLOUD_TOKEN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.UPCLOUD_S3_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.UPCLOUD_S3_SECRET_KEY }}
+      AWS_DEFAULT_REGION: ${{ vars.UPCLOUD_S3_REGION }}
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      S3_ENDPOINT: ${{ vars.UPCLOUD_S3_ENDPOINT }}
+      S3_BUCKET: ${{ vars.UPCLOUD_TFSTATE_BUCKET }}
+      STATE_KEY: correspondence/poc/terraform.tfstate
+      APP_STATE_KEY: correspondence/poc/application/terraform.tfstate
+      API: https://api.upcloud.com/1.3
+      TF_ROOT: environments/internal-poc/correspondence/upcloud/public-access
+      TF_IN_AUTOMATION: 'true'
+      TF_INPUT: 'false'
+      TF_ACTION: ${{ inputs.action }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+      PUBLIC_STATE_KEY: correspondence/poc/public-access/terraform.tfstate
+      ALLOWED_CIDRS: ${{ vars.UPCLOUD_PUBLIC_ALLOWED_CIDRS }}
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: hashicorp/setup-terraform@v4
+      with:
+        terraform_version: 1.14.6
+        terraform_wrapper: false
+    - name: Initialize temporary workspace
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        work=$(mktemp -d "$RUNNER_TEMP/upcloud-connectivity.XXXXXXXX")
+        printf 'WORK=%s\nKUBECONFIG=%s/kubeconfig\n' "$work" "$work" >> "$GITHUB_ENV"
+    - name: Validate requested operation
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$TF_ACTION" in
+          plan|verify) ;;
+          apply|destroy) [[ "$CONFIRMATION" == altinn-corr-internal-poc-public ]] || { echo 'Confirmation must match altinn-corr-internal-poc-public'; exit 1; } ;;
+          *) exit 1 ;;
+        esac
+        [[ $(aws s3api get-bucket-versioning --bucket "$S3_BUCKET" --endpoint-url "$S3_ENDPOINT" --query Status --output text) == Enabled ]]
+        [[ "$S3_ENDPOINT" =~ ^https://[a-z0-9-]+\.upcloudobjects\.com$ ]]
+    - name: Discover existing cluster and application
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+        aws s3 cp "s3://$S3_BUCKET/$STATE_KEY" "$WORK/state.json" --endpoint-url "$S3_ENDPOINT" --only-show-errors
+        jq -er '.outputs.kubernetes_cluster_id.value | strings' "$WORK/state.json" > "$WORK/cluster-id"
+        rm -f "$WORK/state.json"
+        cluster=$(cat "$WORK/cluster-id")
+        [[ "$cluster" =~ ^[0-9a-fA-F-]{36}$ ]]
+        if [[ "$TF_ACTION" != destroy ]]; then
+          aws s3 cp "s3://$S3_BUCKET/$APP_STATE_KEY" "$WORK/app-state.json" --endpoint-url "$S3_ENDPOINT" --only-show-errors
+          jq -e --arg id "$cluster" '.outputs.cluster_id.value == $id and .outputs.application_mode.value == "correspondence"' "$WORK/app-state.json" >/dev/null
+          rm -f "$WORK/app-state.json"
+        fi
+        api "$API/kubernetes/$cluster" > "$WORK/cluster.json"
+        jq -e '.name == "altinn-corr-internal-poc-k8s" and .state == "running" and .private_node_groups == true' "$WORK/cluster.json" >/dev/null
+        jq -e '.control_plane_ip_filter | arrays' "$WORK/cluster.json" > "$WORK/original-filter.json"
+        api "$API/kubernetes/$cluster/kubeconfig" | jq -er '.kubeconfig | strings | select(length>0)' > "$KUBECONFIG"
+        chmod 600 "$KUBECONFIG"
+        python3 tools/ci/upcloud-public-access.py prepare
+    - name: Temporarily allow runner IPv4 address
+      shell: bash
+      run: |
+        set -euo pipefail
+        api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+        cluster=$(cat "$WORK/cluster-id")
+        ip=$(curl -4 --fail --silent --show-error --max-time 15 https://api.ipify.org)
+        python3 - "$ip" "$WORK" <<'PY'
+        import ipaddress,json,sys,pathlib
+        ip=ipaddress.IPv4Address(sys.argv[1]); work=pathlib.Path(sys.argv[2])
+        if not ip.is_global: raise SystemExit('Runner IPv4 is not globally routable')
+        original=json.loads((work/'original-filter.json').read_text())
+        if not all(isinstance(x,str) for x in original): raise SystemExit('Unexpected filter format')
+        networks=[ipaddress.ip_network(x,strict=False) for x in original]
+        if any(n.prefixlen==0 for n in networks): raise SystemExit('Existing filter allows all addresses; review it first')
+        updated=original if any(ip.version==n.version and ip in n for n in networks) else original+[f'{ip}/32']
+        (work/'updated-filter.json').write_text(json.dumps(updated))
+        (work/'patch.json').write_text(json.dumps({'control_plane_ip_filter':updated}))
+        PY
+        if [[ $(jq -cS 'sort' "$WORK/original-filter.json") != $(jq -cS 'sort' "$WORK/updated-filter.json") ]]; then
+          # Save marker before PATCH, in case the response is lost.
+          touch "$WORK/filter-patch-attempted"
+          api -X PATCH -H 'Content-Type: application/json' --data-binary "@$WORK/patch.json" "$API/kubernetes/$cluster" > /dev/null
+          echo 'Runner IPv4 temporarily added to Kubernetes API filter.'
+        else
+          echo 'Runner already covered by existing API filter.'
+        fi
+    - name: Verify API and existing private service
+      shell: bash
+      run: |
+        set -euo pipefail
+        for attempt in $(seq 1 24); do
+          if kubectl --request-timeout=10s get nodes -o name > /dev/null 2>&1; then break; fi
+          [[ "$attempt" != 24 ]] || { echo 'Kubernetes API not reachable'; exit 1; }
+          sleep 5
+        done
+        if [[ "$TF_ACTION" != destroy ]]; then
+          kubectl -n correspondence get deployment correspondence -o json | jq -e '.status.readyReplicas == 1 and .status.availableReplicas == 1 and .spec.replicas == 1' >/dev/null
+          kubectl -n correspondence get service correspondence -o json | jq -e '.spec.type == "ClusterIP" and any(.spec.ports[]; .port == 80 and (.targetPort|tostring) == "2525") and .spec.selector["app.kubernetes.io/name"] == "correspondence" and .spec.selector["app.kubernetes.io/managed-by"] == "terraform"' >/dev/null
+        fi
+    - name: Terraform init and guard state
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        q=json.dumps; e=os.environ; ep=e['S3_ENDPOINT']
+        config=f"bucket = {q(e['S3_BUCKET'])}\nkey = {q(e['PUBLIC_STATE_KEY'])}\nregion = {q(e['AWS_DEFAULT_REGION'])}\nendpoints = {{ s3 = {q(ep)}, iam = {q(ep+':4443/iam')}, sts = {q(ep+':4443/sts')} }}\n"
+        (pathlib.Path(e['WORK'])/'public.tfbackend').write_text(config)
+        PYCODE
+        terraform -chdir="$TF_ROOT" init -input=false -backend-config="$WORK/public.tfbackend" -no-color
+        terraform -chdir="$TF_ROOT" validate -no-color
+        exists=$(aws s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$PUBLIC_STATE_KEY" --endpoint-url "$S3_ENDPOINT" --no-paginate --query "length((Contents || \`[]\`)[?Key=='$PUBLIC_STATE_KEY'])" --output json)
+        [[ "$exists" == 0 || "$exists" == 1 ]]
+        if [[ "$exists" == 1 ]]; then
+          terraform -chdir="$TF_ROOT" state list > "$WORK/resources"
+          if [[ -s "$WORK/resources" ]]; then
+            [[ $(cat "$WORK/resources") == 'kubernetes_service_v1.public[0]' ]]
+            [[ $(terraform -chdir="$TF_ROOT" output -raw cluster_id) == "$(cat "$WORK/cluster-id")" ]]
+          fi
+        fi
+        if [[ "$TF_ACTION" == verify ]]; then
+          [[ -s "$WORK/resources" ]] || { echo 'Public access has not been deployed'; exit 1; }
+        fi
+    - name: Plan only public service
+      shell: bash
+      if: inputs.action != 'verify'
+      run: |
+        set -euo pipefail
+        args=()
+        if [[ "$TF_ACTION" == destroy ]]; then args+=(-destroy); fi
+        terraform -chdir="$TF_ROOT" plan "${args[@]}" -var-file="$WORK/public.tfvars.json" -lock-timeout=120s -out="$WORK/public.tfplan" -no-color
+        terraform -chdir="$TF_ROOT" show -json "$WORK/public.tfplan" | python3 tools/ci/upcloud-public-access.py guard-plan
+    - name: Apply saved public service plan
+      shell: bash
+      if: inputs.action == 'apply' || inputs.action == 'destroy'
+      run: |
+        set -euo pipefail
+        terraform -chdir="$TF_ROOT" apply -lock-timeout=120s -no-color "$WORK/public.tfplan"
+    - name: Verify external access policy and HTTPS
+      shell: bash
+      if: inputs.action == 'apply' || inputs.action == 'verify'
+      run: |
+        set -euo pipefail
+        terraform -chdir="$TF_ROOT" output -json expected_rules > "$WORK/expected-rules.json"
+        terraform -chdir="$TF_ROOT" output -json allowed_cidrs > "$WORK/allowed.json"
+        python3 tools/ci/upcloud-public-access.py verify
+    - name: Verify public service removed
+      shell: bash
+      if: inputs.action == 'destroy'
+      run: |
+        set -euo pipefail
+        [[ -z $(kubectl -n correspondence get svc correspondence-public --ignore-not-found -o name) ]]
+        echo 'PUBLIC_SERVICE_REMOVED; verify cloud load balancer deletion in UpCloud portal.'
+    - name: Restore original API filter and remove temporary credentials
+      shell: bash
+      if: ${{ always() }}
+      run: |
+        set -uo pipefail
+        if [[ -z "${WORK:-}" || ! -d "$WORK" ]]; then exit 0; fi
+        rc=0
+        api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+        if [[ -f "$WORK/filter-patch-attempted" ]]; then
+          cluster=$(cat "$WORK/cluster-id")
+          original=$(jq -cS 'sort' "$WORK/original-filter.json")
+          updated=$(jq -cS 'sort' "$WORK/updated-filter.json")
+          restored=false
+          for attempt in 1 2 3; do
+            if current=$(api "$API/kubernetes/$cluster" | jq -ecS '.control_plane_ip_filter | arrays | sort'); then
+              if [[ "$current" == "$original" ]]; then restored=true; break; fi
+              if [[ "$current" != "$updated" ]]; then
+                echo '::error::API filter changed outside this workflow; manual review required. Not overwriting concurrent changes.'
+                break
+              fi
+              jq -c '{control_plane_ip_filter:.}' "$WORK/original-filter.json" > "$WORK/restore.json"
+              api -X PATCH -H 'Content-Type: application/json' --data-binary "@$WORK/restore.json" "$API/kubernetes/$cluster" >/dev/null || true
+            fi
+            sleep 5
+          done
+          if ! $restored; then
+            if current=$(api "$API/kubernetes/$cluster" | jq -ecS '.control_plane_ip_filter | arrays | sort') && [[ "$current" == "$original" ]]; then restored=true; fi
+          fi
+          if $restored; then echo 'Original Kubernetes API filter restored.'; else echo '::error::API filter restoration not verified. Inspect the cluster IP filter immediately.'; rc=1; fi
+        fi
+        rm -rf -- "$WORK"
+        exit "$rc"
