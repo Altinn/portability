@@ -15,6 +15,17 @@ def run():
     with socket.create_connection((host, port), timeout=15) as raw:
         with context.wrap_socket(raw, server_hostname=host) as sock:
             print("TLS hostname and public CA verified: " + str(sock.version()), flush=True)
+            # Export only an already trusted CA from the verified TLS chain.
+            # Never trust a certificate just because the server supplied it.
+            chain = sock.get_verified_chain()
+            if not chain or len(chain) < 2:
+                raise RuntimeError("Verified CA chain unavailable")
+            anchor = chain[-1]
+            if anchor not in context.get_ca_certs(binary_form=True):
+                raise RuntimeError("Verified chain does not end in a system-trusted CA")
+            print("VALKEY_TRUSTED_CA_PEM_BEGIN", flush=True)
+            print(ssl.DER_cert_to_PEM_cert(anchor), end="", flush=True)
+            print("VALKEY_TRUSTED_CA_PEM_END", flush=True)
             stream = sock.makefile("rb")
             def command(*args):
                 data = [str(a).encode() for a in args]
