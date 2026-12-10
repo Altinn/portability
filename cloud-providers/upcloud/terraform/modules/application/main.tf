@@ -1,4 +1,8 @@
 locals {
+  # The ported app writes its PostgreSQL CA to /app/certs at startup.
+  # Only enable this volume for real application configuration, not smoke.
+  prepare_postgresql_ca = contains(nonsensitive(keys(var.secret_environment_variables)), "DatabaseOptions__SslRootCertificatePem")
+
   labels = {
     "app.kubernetes.io/name"       = var.name
     "app.kubernetes.io/managed-by" = "terraform"
@@ -77,6 +81,76 @@ resource "kubernetes_deployment_v1" "this" {
 
       spec {
         automount_service_account_token = false
+
+        dynamic "security_context" {
+          for_each = local.prepare_postgresql_ca ? [1] : []
+          content {
+            # Shared supplementary group; do not change the application UID.
+            fs_group = "1654"
+          }
+        }
+
+        dynamic "volume" {
+          for_each = local.prepare_postgresql_ca ? [1] : []
+          content {
+            name = "postgresql-ca"
+            empty_dir {}
+          }
+        }
+
+        dynamic "init_container" {
+          for_each = local.prepare_postgresql_ca ? [1] : []
+          content {
+            name              = "prepare-postgresql-ca"
+            # Reuse the image already verified by the smoke deployment.
+            image             = "docker.io/nginxinc/nginx-unprivileged:1.28-alpine"
+            image_pull_policy = "IfNotPresent"
+            command           = ["/bin/sh", "-ec"]
+            args = [<<-SCRIPT
+              umask 002
+              if ! printf '%s\n' "$POSTGRESQL_CA_PEM" | grep -q '^-----BEGIN CERTIFICATE-----'; then
+                echo 'PostgreSQL CA PEM missing or malformed' >&2
+                exit 1
+              fi
+              printf '%s\n' "$POSTGRESQL_CA_PEM" > /app/certs/postgresql-ca.pem
+              chmod 0664 /app/certs/postgresql-ca.pem
+              test -s /app/certs/postgresql-ca.pem
+              echo 'POSTGRESQL_CA_FILE_PREPARED'
+            SCRIPT
+            ]
+
+            env {
+              name = "POSTGRESQL_CA_PEM"
+              value_from {
+                secret_key_ref {
+                  name = kubernetes_secret_v1.application.metadata[0].name
+                  key  = "DatabaseOptions__SslRootCertificatePem"
+                }
+              }
+            }
+
+            volume_mount {
+              name       = "postgresql-ca"
+              mount_path = "/app/certs"
+              read_only  = false
+            }
+
+            security_context {
+              run_as_non_root            = true
+              run_as_user                = "101"
+              run_as_group               = "101"
+              allow_privilege_escalation = false
+              capabilities {
+                drop = ["ALL"]
+              }
+            }
+
+            resources {
+              requests = { cpu = "10m", memory = "16Mi" }
+              limits   = { cpu = "100m", memory = "64Mi" }
+            }
+          }
+        }
         dynamic "image_pull_secrets" {
           for_each = var.create_registry_pull_secret ? [1] : []
 
@@ -89,6 +163,15 @@ resource "kubernetes_deployment_v1" "this" {
           name              = var.name
           image             = var.image
           image_pull_policy = "IfNotPresent"
+
+          dynamic "volume_mount" {
+            for_each = local.prepare_postgresql_ca ? [1] : []
+            content {
+              name       = "postgresql-ca"
+              mount_path = "/app/certs"
+              read_only  = false
+            }
+          }
 
           port {
             name           = "http"

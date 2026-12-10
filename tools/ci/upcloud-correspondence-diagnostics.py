@@ -20,6 +20,9 @@ RULES = {
     "REDIS_ACL": r"\bNOPERM\b|no permissions to run the|no permissions to access",
     "TLS_CERTIFICATE": r"RemoteCertificate(?:NameMismatch|ChainErrors|NotAvailable)|certificate (?:verify failed|validation failed|chain|is invalid)|UntrustedRoot|PartialChain|AuthenticationException|SSL connection could not be established",
     "CERTIFICATE_FILE": r"(?:FileNotFoundException|DirectoryNotFoundException|UnauthorizedAccessException).{0,200}(?:cert|\.pem)|(?:certs/|\.pem).{0,160}(?:permission denied|read-only file system)",
+    "POSTGRESQL_CA_PATH_REFERENCED": r"/app/certs/postgresql-ca\.pem",
+    "CERTIFICATE_FILE_NOT_FOUND": r"(?:FileNotFoundException|DirectoryNotFoundException).{0,250}(?:cert|\.pem)",
+    "CERTIFICATE_FILE_ACCESS_DENIED": r"(?:UnauthorizedAccessException|IOException).{0,250}(?:cert|\.pem)|(?:certs/|\.pem).{0,160}(?:permission denied|read-only file system|access.{0,30}denied)",
     "DOTNET_CONFIG_VALIDATION": r"OptionsValidationException|ConfigurationErrorsException|Value cannot be null|Missing required configuration|configuration (?:is missing|not found)|ArgumentNullException",
     "AZURE_IDENTITY_OR_KEYVAULT": r"DefaultAzureCredential|CredentialUnavailableException|AuthenticationFailedException|Azure\.Security\.KeyVault|ManagedIdentityCredential",
     "MASKINPORTEN_OR_TOKEN": r"Maskinporten.*(?:Exception|failed|error)|invalid_client|invalid_grant|invalid_scope|SecurityTokenException",
@@ -100,6 +103,16 @@ def main():
                         continue
                     info = state[key]
                     print(f"  {label}: {key}; reason={safe_reason(info.get('reason'))}; exitCode={num(info.get('exitCode'))}; signal={num(info.get('signal'))}")
+        for cs in ps.get("initContainerStatuses", []):
+            if cs.get("name") != "prepare-postgresql-ca":
+                continue
+            for key in ("running", "waiting", "terminated"):
+                if key in cs.get("state", {}):
+                    info = cs["state"][key]
+                    print(f"  CA init: {key}; reason={safe_reason(info.get('reason'))}; exitCode={num(info.get('exitCode'))}")
+            init_log = kubectl("logs", name, "-c", "prepare-postgresql-ca", "--tail=30", "--limit-bytes=8192")
+            if init_log.returncode == 0:
+                print("  CA init marker: " + ("POSTGRESQL_CA_FILE_PREPARED" if "POSTGRESQL_CA_FILE_PREPARED" in init_log.stdout.splitlines() else "not found"))
         events = kubectl("get", "events", "--field-selector", "involvedObject.uid="+uid, "-o", "json")
         if events.returncode == 0:
             for event in json.loads(events.stdout).get("items", [])[:40]:
