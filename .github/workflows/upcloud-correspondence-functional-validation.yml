@@ -1,0 +1,280 @@
+name: UpCloud - Correspondence Functional Validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_config_confirmed:
+        description: Confirm approved non-production image and TT02 configuration
+        type: boolean
+        default: false
+      check_terraform_plans:
+        description: Also check both Terraform states for changes (plan only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upcloud-correspondence-poc
+  cancel-in-progress: false
+
+jobs:
+  validation:
+    runs-on: ubuntu-24.04
+    environment: upcloud-poc
+    timeout-minutes: 30
+    env:
+      UPCLOUD_TOKEN: ${{ secrets.UPCLOUD_TOKEN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.UPCLOUD_S3_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.UPCLOUD_S3_SECRET_KEY }}
+      AWS_DEFAULT_REGION: ${{ vars.UPCLOUD_S3_REGION }}
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      S3_ENDPOINT: ${{ vars.UPCLOUD_S3_ENDPOINT }}
+      S3_BUCKET: ${{ vars.UPCLOUD_TFSTATE_BUCKET }}
+      STATE_KEY: correspondence/poc/terraform.tfstate
+      APP_STATE_KEY: correspondence/poc/application/terraform.tfstate
+      API: https://api.upcloud.com/1.3
+      TF_ROOT: environments/internal-poc/correspondence/upcloud/application
+      TF_IN_AUTOMATION: 'true'
+      TF_INPUT: 'false'
+      TF_ACTION: plan
+      APP_MODE: correspondence
+      CONFIRMATION: ""
+      NS: corr-func-${{ github.run_id }}-${{ github.run_attempt }}
+      TEST_CONFIG_CONFIRMED: ${{ inputs.test_config_confirmed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.14.6
+          terraform_wrapper: false
+      - name: Initialize temporary workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/upcloud-connectivity.XXXXXXXX")
+          printf 'WORK=%s\nKUBECONFIG=%s/kubeconfig\n' "$work" "$work" >> "$GITHUB_ENV"
+      - name: Confirm test scope and state versioning
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TEST_CONFIG_CONFIRMED" == true ]] || { echo "Confirm approved non-production configuration first."; exit 1; }
+          [[ $(aws s3api get-bucket-versioning --bucket "$S3_BUCKET" --endpoint-url "$S3_ENDPOINT" --query Status --output text) == Enabled ]]
+      - name: Discover cluster and application infrastructure
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          command -v kubectl >/dev/null
+          command -v jq >/dev/null
+          command -v aws >/dev/null
+          test -n "$UPCLOUD_TOKEN"
+          [[ "$S3_ENDPOINT" =~ ^https://[a-z0-9-]+\.upcloudobjects\.com$ ]]
+          api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+          aws s3 cp "s3://$S3_BUCKET/$STATE_KEY" "$WORK/state.json" --endpoint-url "$S3_ENDPOINT" --only-show-errors
+          jq -er '.outputs.kubernetes_cluster_id.value | strings | select(length>0)' "$WORK/state.json" > "$WORK/cluster-id"
+          cluster=$(cat "$WORK/cluster-id")
+          [[ "$cluster" =~ ^[0-9a-fA-F-]{36}$ ]]
+          api "$API/kubernetes/$cluster" > "$WORK/cluster.json"
+          jq -e '.name == "altinn-corr-internal-poc-k8s" and .state == "running" and .private_node_groups == true' "$WORK/cluster.json" >/dev/null
+          jq -e '.control_plane_ip_filter | arrays' "$WORK/cluster.json" > "$WORK/original-filter.json"
+          api "$API/kubernetes/$cluster/kubeconfig" | jq -er '.kubeconfig | strings | select(length>0)' > "$KUBECONFIG"
+          chmod 600 "$KUBECONFIG"
+          if [[ "$TF_ACTION" != destroy && "$APP_MODE" == correspondence ]]; then
+            jq -er '.outputs.postgresql_id.value | strings | select(length>0)' "$WORK/state.json" > "$WORK/db-id"
+            jq -erj '.outputs.postgresql_host.value | strings | select(length>0)' "$WORK/state.json" > "$WORK/PGHOST"
+            jq -erj '.outputs.postgresql_port.value | tostring | select(test("^[0-9]+$"))' "$WORK/state.json" > "$WORK/PGPORT"
+            db=$(cat "$WORK/db-id")
+            [[ "$db" =~ ^[0-9a-fA-F-]{36}$ ]]
+            api "$API/database/$db" | jq -e '.properties.public_access == false' >/dev/null
+            api "$API/database/certificate" | jq -er '.certificate | strings | select(length>0)' > "$WORK/ca.crt"
+            openssl x509 -in "$WORK/ca.crt" -noout >/dev/null
+            jq -er '.outputs.valkey_id.value | strings | select(length>0)' "$WORK/state.json" > "$WORK/valkey-id"
+            vk=$(cat "$WORK/valkey-id")
+            [[ "$vk" =~ ^[0-9a-fA-F-]{36}$ ]]
+            api "$API/database/$vk" > "$WORK/valkey-service.json"
+            api "$API/database/$vk/users/correspondence_app" > "$WORK/valkey-user.json"
+            python3 tools/ci/upcloud-valkey-config.py
+            rm -f "$WORK/valkey-service.json" "$WORK/valkey-user.json"
+            jq -er '.outputs.object_storage_id.value | strings | select(length>0)' "$WORK/state.json" > "$WORK/storage-id"
+            for item in endpoint bucket region; do
+              jq -erj --arg output "object_storage_$item" '.outputs[$output].value | strings | select(length>0)' "$WORK/state.json" > "$WORK/app-$item"
+            done
+            for field in access_key_id secret_access_key; do
+              file="$WORK/runtime-$field"
+              jq -erj --arg field "$field" '.outputs.object_storage_runtime_credentials.value[$field] | strings | select(length>0)' "$WORK/state.json" > "$file"
+              value=$(cat "$file")
+              [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]]
+              printf '::add-mask::%s\n' "${value//%/%25}"
+              unset value
+            done
+            storage=$(cat "$WORK/storage-id")
+            endpoint=$(cat "$WORK/app-endpoint")
+            bucket=$(cat "$WORK/app-bucket")
+            [[ "$storage" =~ ^[0-9a-fA-F-]{36}$ ]]
+            [[ "$endpoint" =~ ^https://[a-z0-9-]+-private\.upcloudobjects\.com$ ]]
+            [[ "$endpoint" != "$S3_ENDPOINT" && "$endpoint" != "${S3_ENDPOINT%.upcloudobjects.com}-private.upcloudobjects.com" && "$bucket" != "$S3_BUCKET" && "$bucket" == correspondence ]]
+            api "$API/object-storage-2/$storage" | jq -e --arg endpoint "${endpoint#https://}" '.name == "altinn-corr-internal-poc-storage" and .operational_state == "running" and (.endpoints | any(.type == "private" and .domain_name == $endpoint)) and (.endpoints | all(.type != "public"))' >/dev/null
+          fi
+          rm -f "$WORK/state.json"
+          echo 'Cluster and required application infrastructure verified.'
+      - name: Prepare private Terraform input
+        shell: bash
+        env:
+          APP_IMAGE: ${{ vars.UPCLOUD_CORRESPONDENCE_IMAGE }}
+          APP_PASSWORD: ${{ secrets.UPCLOUD_CORRESPONDENCE_DB_PASSWORD }}
+          REDIS_CA: ${{ secrets.UPCLOUD_CORRESPONDENCE_REDIS_CA_PEM }}
+          APP_SECRETS: ${{ secrets.UPCLOUD_CORRESPONDENCE_APPLICATION_SECRETS_JSON }}
+          REGISTRY_USERNAME: ${{ vars.UPCLOUD_REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.UPCLOUD_REGISTRY_PULL_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 tools/ci/upcloud-application-config.py
+          # Mask each dynamic secret individually; do not log the JSON.
+          python3 - <<'PYCODE'
+          import json,os,pathlib
+          p=pathlib.Path(os.environ['WORK'])/'app.tfvars.json'
+          c=json.loads(p.read_text())
+          for value in list(c['secret_environment_variables'].values())+[c.get('registry_password','')]:
+              if value:
+                  print('::add-mask::'+value.replace('%','%25').replace('\r','%0D').replace('\n','%0A'))
+          PYCODE
+      - name: Check infrastructure Terraform drift before changing API filter
+        if: inputs.check_terraform_plans
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PYCODE'
+          import json, os, pathlib
+          e=os.environ; q=json.dumps; ep=e['S3_ENDPOINT']; work=pathlib.Path(e['WORK'])
+          for name,key in [('app',e['APP_STATE_KEY']),('infra',e['STATE_KEY'])]:
+              config=f"bucket = {q(e['S3_BUCKET'])}\nkey = {q(key)}\nregion = {q(e['AWS_DEFAULT_REGION'])}\nendpoints = {{ s3 = {q(ep)}, iam = {q(ep+':4443/iam')}, sts = {q(ep+':4443/sts')} }}\n"
+              (work/f'{name}.tfbackend').write_text(config)
+          PYCODE
+          infra=environments/internal-poc/correspondence/upcloud/terraform
+          grep -Eq '^name_prefix[[:space:]]*=[[:space:]]*"altinn-corr-internal-poc"[[:space:]]*$' "$infra/terraform.tfvars"
+          if ! terraform -chdir="$infra" init -input=false -backend-config="$WORK/infra.tfbackend" -no-color > "$WORK/infra-init.log" 2>&1; then echo 'Infrastructure init failed (raw log withheld).'; exit 1; fi
+          if ! terraform -chdir="$infra" validate -no-color > "$WORK/infra-validate.log" 2>&1; then echo 'Infrastructure validate failed (raw log withheld).'; exit 1; fi
+          rc=0
+          terraform -chdir="$infra" plan -input=false -detailed-exitcode -lock-timeout=120s -no-color -var=name_prefix=altinn-corr-internal-poc > "$WORK/infra-plan.log" 2>&1 || rc=$?
+          case "$rc" in
+            0) echo 'TERRAFORM_INFRA_NO_CHANGES' ;;
+            2) echo 'TERRAFORM_INFRA_CHANGES_DETECTED; run the existing plan workflow for details'; exit 1 ;;
+            *) echo 'TERRAFORM_INFRA_PLAN_FAILED; run the existing plan workflow for details'; exit 1 ;;
+          esac
+      - name: Temporarily allow runner IPv4 address
+        shell: bash
+        run: |
+          set -euo pipefail
+          api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+          cluster=$(cat "$WORK/cluster-id")
+          ip=$(curl -4 --fail --silent --show-error --max-time 15 https://api.ipify.org)
+          python3 - "$ip" "$WORK" <<'PY'
+          import ipaddress,json,sys,pathlib
+          ip=ipaddress.IPv4Address(sys.argv[1]); work=pathlib.Path(sys.argv[2])
+          if not ip.is_global: raise SystemExit('Runner IPv4 is not globally routable')
+          original=json.loads((work/'original-filter.json').read_text())
+          if not all(isinstance(x,str) for x in original): raise SystemExit('Unexpected filter format')
+          networks=[ipaddress.ip_network(x,strict=False) for x in original]
+          if any(n.prefixlen==0 for n in networks): raise SystemExit('Existing filter allows all addresses; review it first')
+          updated=original if any(ip.version==n.version and ip in n for n in networks) else original+[f'{ip}/32']
+          (work/'updated-filter.json').write_text(json.dumps(updated))
+          (work/'patch.json').write_text(json.dumps({'control_plane_ip_filter':updated}))
+          PY
+          if [[ $(jq -cS 'sort' "$WORK/original-filter.json") != $(jq -cS 'sort' "$WORK/updated-filter.json") ]]; then
+            # Save marker before PATCH, in case the response is lost.
+            touch "$WORK/filter-patch-attempted"
+            api -X PATCH -H 'Content-Type: application/json' --data-binary "@$WORK/patch.json" "$API/kubernetes/$cluster" > /dev/null
+            echo 'Runner IPv4 temporarily added to Kubernetes API filter.'
+          else
+            echo 'Runner already covered by existing API filter.'
+          fi
+      - name: Verify Kubernetes API and worker nodes
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 24); do
+            if kubectl --request-timeout=10s get nodes -o json > "$WORK/nodes.json" 2>/dev/null; then break; fi
+            if [[ "$attempt" == 24 ]]; then echo 'Kubernetes API unreachable; check filter propagation and runner egress IP.'; exit 1; fi
+            sleep 5
+          done
+          kubectl wait --for=condition=Ready nodes --all --timeout=120s
+          kubectl get nodes -o wide
+          kubectl get nodes -o json | jq -e '[.items[] | select(any(.status.conditions[]; .type=="Ready" and .status=="True"))] | length>=2' >/dev/null
+          kubectl get storageclass
+          echo 'Kubernetes API reachable; at least two worker nodes Ready.'
+      - name: Validate live Correspondence and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/ci/upcloud-functional-validation.py
+      - name: Check application Terraform drift (plan only)
+        if: inputs.check_terraform_plans
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          if ! terraform -chdir="$TF_ROOT" init -input=false -backend-config="$WORK/app.tfbackend" -no-color > "$WORK/app-init.log" 2>&1; then echo 'Application state init failed (raw log withheld).'; exit 1; fi
+          [[ $(terraform -chdir="$TF_ROOT" output -raw cluster_id 2>/dev/null) == "$(cat "$WORK/cluster-id")" ]]
+          [[ $(terraform -chdir="$TF_ROOT" output -raw application_mode 2>/dev/null) == correspondence ]]
+          if ! terraform -chdir="$TF_ROOT" validate -no-color > "$WORK/app-validate.log" 2>&1; then echo 'Application Terraform validate failed (raw log withheld).'; exit 1; fi
+          rc=0
+          terraform -chdir="$TF_ROOT" plan -input=false -detailed-exitcode -lock-timeout=120s -no-color -var-file="$WORK/app.tfvars.json" > "$WORK/app-plan.log" 2>&1 || rc=$?
+          case "$rc" in
+            0) echo 'TERRAFORM_APP_NO_CHANGES' ;;
+            2) echo 'TERRAFORM_APP_CHANGES_DETECTED; run the existing plan workflow for details'; exit 1 ;;
+            *) echo 'TERRAFORM_APP_PLAN_FAILED; run the existing plan workflow for details'; exit 1 ;;
+          esac
+      - name: Report validation scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'CORRESPONDENCE_FUNCTIONAL_VALIDATION_OK (internal baseline)'
+          echo 'External auth, business API calls, attachment upload/download via the app and full migration-set comparison are not tested.'
+      - name: Cleanup probe and restore original API filter
+        shell: bash
+        if: ${{ always() }}
+        run: |
+          set -uo pipefail
+          if [[ -z "${WORK:-}" || ! -d "$WORK" ]]; then exit 0; fi
+          rc=0
+          if [[ -f "$WORK/namespace-created" ]]; then
+            if [[ "$NS" =~ ^corr-func-[0-9]+-[0-9]+$ ]]; then
+              kubectl --request-timeout=30s delete namespace "$NS" --ignore-not-found --wait=true --timeout=90s || { echo '::error::Probe namespace cleanup failed; remove it manually.'; rc=1; }
+            else
+              echo '::error::Unexpected probe namespace; manual cleanup required.'; rc=1
+            fi
+          fi
+          api() { curl --fail --silent --show-error --connect-timeout 10 --max-time 40 -H "Authorization: Bearer $UPCLOUD_TOKEN" "$@"; }
+          if [[ -f "$WORK/filter-patch-attempted" ]]; then
+            cluster=$(cat "$WORK/cluster-id")
+            original=$(jq -cS 'sort' "$WORK/original-filter.json")
+            updated=$(jq -cS 'sort' "$WORK/updated-filter.json")
+            restored=false
+            for attempt in 1 2 3; do
+              if current=$(api "$API/kubernetes/$cluster" | jq -ecS '.control_plane_ip_filter | arrays | sort'); then
+                if [[ "$current" == "$original" ]]; then restored=true; break; fi
+                if [[ "$current" != "$updated" ]]; then
+                  echo '::error::API filter changed outside this workflow; manual review required. Not overwriting concurrent changes.'
+                  break
+                fi
+                jq -c '{control_plane_ip_filter:.}' "$WORK/original-filter.json" > "$WORK/restore.json"
+                api -X PATCH -H 'Content-Type: application/json' --data-binary "@$WORK/restore.json" "$API/kubernetes/$cluster" >/dev/null || true
+              fi
+              sleep 5
+            done
+            if ! $restored; then
+              if current=$(api "$API/kubernetes/$cluster" | jq -ecS '.control_plane_ip_filter | arrays | sort') && [[ "$current" == "$original" ]]; then restored=true; fi
+            fi
+            if $restored; then echo 'Original Kubernetes API filter restored.'; else echo '::error::API filter restoration not verified. Inspect the cluster IP filter immediately.'; rc=1; fi
+          fi
+          rm -rf -- "$WORK"
+          exit "$rc"
