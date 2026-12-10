@@ -214,7 +214,7 @@ jobs:
                     finish() {
                       local rc=$?
                       trap - EXIT
-                      if ! cleanup_versions; then echo 'WARNING: synthetic probe version cleanup failed; inspect the exact _connectivity key.'; rc=1; fi
+                      if ! cleanup_versions; then echo 'WARNING: synthetic probe version cleanup failed; inspect the exact _connectivity key.'; rc=1; else echo 'Probe version cleanup completed on exit.'; fi
                       rm -f /tmp/probe.txt /tmp/result.txt /tmp/unsigned.txt /tmp/unsigned.err
                       exit "$rc"
                     }
@@ -232,10 +232,34 @@ jobs:
                     fi
                     grep -Eiq 'AccessDenied|Forbidden|\(403\)' /tmp/unsigned.err || { echo 'Anonymous read rejection could not be verified'; exit 1; }
                     echo 'Anonymous read denied.'
-                    s3 runtime delete-object --bucket "$bucket" --key "$key" >/dev/null
-                    [[ $(s3 runtime list-objects-v2 --bucket "$bucket" --prefix "$key" --query KeyCount --output text) == 0 ]]
+                    echo 'Deleting probe object with application credentials...'
+                    if ! s3 runtime delete-object --bucket "$bucket" --key "$key" --output json; then
+                      echo 'ERROR: application DeleteObject request failed.'; exit 1
+                    fi
+                    # Count actual matching keys, not the optional KeyCount field.
+                    # An empty S3 listing may omit Contents altogether.
+                    remaining='unknown'
+                    for attempt in 1 2 3 4 5; do
+                      if ! remaining=$(s3 runtime list-objects-v2 --bucket "$bucket" --prefix "$key" \
+                        --no-paginate --query 'length(Contents || `[]`)' --output json); then
+                        echo 'ERROR: post-delete ListObjectsV2 request failed.'; exit 1
+                      fi
+                      echo "Post-delete visible objects (attempt $attempt): $remaining"
+                      [[ "$remaining" =~ ^[0-9]+$ ]] || { echo 'ERROR: unexpected listing count.'; exit 1; }
+                      if [[ "$remaining" == 0 ]]; then break; fi
+                      sleep "$attempt"
+                    done
+                    [[ "$remaining" == 0 ]] || { echo 'ERROR: probe object still visible after deletion.'; exit 1; }
                     echo 'Application credentials: delete OK.'
-                    cleanup_versions
+                    cleanup_versions || { echo 'ERROR: probe version cleanup failed.'; exit 1; }
+                    for kind in Versions DeleteMarkers; do
+                      if ! remaining=$(s3 setup list-object-versions --bucket "$bucket" --prefix "$key" \
+                        --query "length(($kind || \`[]\`)[?Key=='$key'])" --output json); then
+                        echo "ERROR: could not verify cleanup of $kind."; exit 1
+                      fi
+                      echo "Remaining probe $kind: $remaining"
+                      [[ "$remaining" == 0 ]] || { echo "ERROR: probe $kind remain after cleanup."; exit 1; }
+                    done
                     trap - EXIT
                     echo 'Probe object versions removed.'
                     echo 'OBJECT_STORAGE_CONNECTIVITY_OK'
