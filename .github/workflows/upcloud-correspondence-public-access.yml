@@ -52,10 +52,6 @@ jobs:
       TF_ACTION: ${{ inputs.action }}
       CONFIRMATION: ${{ inputs.confirmation }}
       PUBLIC_STATE_KEY: correspondence/poc/public-access/terraform.tfstate
-      ALLOWED_CIDRS: ${{ vars.UPCLOUD_PUBLIC_ALLOWED_CIDRS }}
-      ALLOW_ALL: ${{ vars.UPCLOUD_PUBLIC_ALLOW_ALL }}
-      ENABLE_API: ${{ vars.UPCLOUD_PUBLIC_ENABLE_API }}
-      API_ALLOW_ALL: ${{ vars.UPCLOUD_PUBLIC_API_ALLOW_ALL }}
       PUBLIC_API_CONFIRMED: ${{ inputs.public_api_exposure_confirmed }}
       TEST_CONFIG_CONFIRMED: ${{ inputs.api_test_config_confirmed }}
     steps:
@@ -86,6 +82,11 @@ jobs:
         [[ "$S3_ENDPOINT" =~ ^https://[a-z0-9-]+\.upcloudobjects\.com$ ]]
     - name: Discover existing cluster and application
       shell: bash
+      env:
+        ALLOWED_CIDRS: ${{ vars.UPCLOUD_PUBLIC_ALLOWED_CIDRS }}
+        ALLOW_ALL: ${{ vars.UPCLOUD_PUBLIC_ALLOW_ALL }}
+        ENABLE_API: ${{ vars.UPCLOUD_PUBLIC_ENABLE_API }}
+        API_ALLOW_ALL: ${{ vars.UPCLOUD_PUBLIC_API_ALLOW_ALL }}
       run: |
         set -euo pipefail
         umask 077
@@ -105,7 +106,25 @@ jobs:
         jq -e '.control_plane_ip_filter | arrays' "$WORK/cluster.json" > "$WORK/original-filter.json"
         api "$API/kubernetes/$cluster/kubeconfig" | jq -er '.kubeconfig | strings | select(length>0)' > "$KUBECONFIG"
         chmod 600 "$KUBECONFIG"
+        if [[ "$TF_ACTION" == plan || "$TF_ACTION" == apply ]]; then
+          # Fail closed on missing/invalid values instead of silently planning restricted mode.
+          api_value="${API_ALLOW_ALL,,}"
+          if [[ "$api_value" != true && "$api_value" != false ]]; then
+            echo '::error::UPCLOUD_PUBLIC_API_ALLOW_ALL must be explicitly set to true or false in upcloud-poc Environment variables.'
+            exit 1
+          fi
+          printf 'PUBLIC_ACCESS_INPUTS api_allow_all=%s\n' "$api_value"
+          if [[ "$api_value" == true && ( "${ENABLE_API,,}" != true || "${ALLOW_ALL,,}" != true ) ]]; then
+            echo '::error::Public API access requires UPCLOUD_PUBLIC_ALLOW_ALL=true and UPCLOUD_PUBLIC_ENABLE_API=true.'
+            exit 1
+          fi
+        fi
         python3 tools/ci/upcloud-public-access.py prepare
+        if [[ "$TF_ACTION" == plan || "$TF_ACTION" == apply ]]; then
+          jq -c '{allow_all, enable_api, api_allow_all, effective_cidr_count: (.allowed_cidrs | length)}' "$WORK/public.tfvars.json"
+          jq -e --arg expected "$api_value" '.api_allow_all == ($expected == "true")' "$WORK/public.tfvars.json" >/dev/null || { echo '::error::Prepared Terraform API mode does not match requested GitHub variable.'; exit 1; }
+          echo 'PUBLIC_ACCESS_INPUTS_VERIFIED'
+        fi
     - name: Temporarily allow runner IPv4 address
       shell: bash
       run: |
