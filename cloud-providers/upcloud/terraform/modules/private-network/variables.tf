@@ -1,0 +1,16 @@
+variable "name" {
+  type = string
+}
+
+variable "zone" {
+  type = string
+}
+
+variable "cidr" {
+  type = string
+}
+
+variable "enable_nat" {
+  type    = bool
+  default = false
+}
