@@ -45,6 +45,7 @@ jobs:
       CONFIRMATION: ${{ inputs.confirmation }}
       PUBLIC_STATE_KEY: correspondence/poc/public-access/terraform.tfstate
       ALLOWED_CIDRS: ${{ vars.UPCLOUD_PUBLIC_ALLOWED_CIDRS }}
+      ALLOW_ALL: ${{ vars.UPCLOUD_PUBLIC_ALLOW_ALL }}
     steps:
     - uses: actions/checkout@v6
       with:
