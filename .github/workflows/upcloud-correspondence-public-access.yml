@@ -3,7 +3,7 @@ name: UpCloud - Correspondence Public Access
   workflow_dispatch:
     inputs:
       action:
-        description: Plan, apply, verify or destroy public health endpoint
+        description: Plan, apply, verify or destroy external access policy
         type: choice
         options:
         - plan
@@ -15,6 +15,10 @@ name: UpCloud - Correspondence Public Access
         description: For apply/destroy type altinn-corr-internal-poc-public
         type: string
         default: ''
+      api_test_config_confirmed:
+        description: Approved TT02 configuration, synthetic data and functional API test access
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -46,6 +50,8 @@ jobs:
       PUBLIC_STATE_KEY: correspondence/poc/public-access/terraform.tfstate
       ALLOWED_CIDRS: ${{ vars.UPCLOUD_PUBLIC_ALLOWED_CIDRS }}
       ALLOW_ALL: ${{ vars.UPCLOUD_PUBLIC_ALLOW_ALL }}
+      ENABLE_API: ${{ vars.UPCLOUD_PUBLIC_ENABLE_API }}
+      TEST_CONFIG_CONFIRMED: ${{ inputs.api_test_config_confirmed }}
     steps:
     - uses: actions/checkout@v6
       with:
@@ -134,6 +140,20 @@ jobs:
           kubectl -n correspondence get deployment correspondence -o json | jq -e '.status.readyReplicas == 1 and .status.availableReplicas == 1 and .spec.replicas == 1' >/dev/null
           kubectl -n correspondence get service correspondence -o json | jq -e '.spec.type == "ClusterIP" and any(.spec.ports[]; .port == 80 and (.targetPort|tostring) == "2525") and .spec.selector["app.kubernetes.io/name"] == "correspondence" and .spec.selector["app.kubernetes.io/managed-by"] == "terraform"' >/dev/null
         fi
+    - name: Confirm application base URL before enabling API
+      shell: bash
+      if: inputs.action == 'plan' || inputs.action == 'apply'
+      run: |
+        set -euo pipefail
+        if [[ $(jq -r .enable_api "$WORK/public.tfvars.json") == true ]]; then
+          hostname=$(kubectl -n correspondence get svc correspondence-public -o json | jq -er '.status.loadBalancer.ingress[0].hostname | strings')
+          [[ "$hostname" =~ ^lb-[a-z0-9-]+\.upcloudlb\.com$ ]]
+          if ! kubectl -n correspondence get secret correspondence-environment -o json | jq -e --arg url "https://$hostname" '.data.GeneralSettings__CorrespondenceBaseUrl | @base64d | . == $url' >/dev/null; then
+            echo 'Update CorrespondenceBaseUrl to the current HTTPS hostname and deploy the application first.'
+            exit 1
+          fi
+          echo 'CORRESPONDENCE_BASE_URL_MATCHES_PUBLIC_HOST'
+        fi
     - name: Terraform init and guard state
       shell: bash
       run: |
@@ -181,6 +201,7 @@ jobs:
         set -euo pipefail
         terraform -chdir="$TF_ROOT" output -json expected_rules > "$WORK/expected-rules.json"
         terraform -chdir="$TF_ROOT" output -json allowed_cidrs > "$WORK/allowed.json"
+        terraform -chdir="$TF_ROOT" output -json | jq -e '{allow_all: (if has("allow_all") then .allow_all.value else (.allowed_cidrs.value | length == 0) end), api_enabled: (if has("api_enabled") then .api_enabled.value else false end)}' > "$WORK/mode.json"
         python3 tools/ci/upcloud-public-access.py verify
     - name: Verify public service removed
       shell: bash

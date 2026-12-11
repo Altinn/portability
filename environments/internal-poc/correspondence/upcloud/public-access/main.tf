@@ -8,31 +8,54 @@ locals {
       payload      = base64encode("CORRESPONDENCE_POC_ACCESS_DENIED")
     }
   }]
+  health_paths = ["/healthz", "/health"]
+  api_paths = {
+    GET = [
+      "^/correspondence/api/v1/correspondence$",
+      "^/correspondence/api/v1/correspondence/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(/(details|content))?$",
+      "^/correspondence/api/v1/correspondence/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/attachment/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/download$",
+      "^/correspondence/api/v1/attachment/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(/(details|download))?$",
+    ]
+    POST = [
+      "^/correspondence/api/v1/correspondence(/upload)?$",
+      "^/correspondence/api/v1/correspondence/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/(markasread|confirm)$",
+      "^/correspondence/api/v1/attachment$",
+      "^/correspondence/api/v1/attachment/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/upload$",
+    ]
+    DELETE = [
+      "^/correspondence/api/v1/correspondence/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/purge$",
+    ]
+  }
   rules = concat([
-    for allow_all in [var.allow_all] : {
+    for restricted in [true] : {
       name               = "deny-unapproved-source"
       priority           = 100
       matching_condition = "and"
-      matchers = [for cidr in var.allowed_cidrs : {
+      matchers = concat([for cidr in var.allowed_cidrs : {
         type         = "src_ip"
         inverse      = true
         match_src_ip = { value = cidr }
-      }]
+      }], [for path in local.health_paths : {
+        type       = "path"
+        inverse    = true
+        match_path = { method = "exact", value = path, ignore_case = false }
+      } if var.allow_all])
       actions = local.deny_action
-    } if !allow_all
+    } if !var.allow_all || var.enable_api
   ], [
-    {
+    for health_only in [true] : {
       name               = "deny-non-health-path"
       priority           = 90
       matching_condition = "and"
-      matchers = [for path in ["/healthz", "/health"] : {
+      matchers = [for path in local.health_paths : {
         type       = "path"
         inverse    = true
         match_path = { method = "exact", value = path, ignore_case = false }
       }]
       actions = local.deny_action
-    },
-    {
+    } if !var.enable_api
+  ], [
+    for health_only in [true] : {
       name               = "deny-non-get"
       priority           = 80
       matching_condition = "and"
@@ -42,7 +65,39 @@ locals {
         match_http_method = { value = "GET" }
       }]
       actions = local.deny_action
-    }
+    } if !var.enable_api
+  ], [
+    for api in [true] : {
+      name               = "deny-unlisted-method"
+      priority           = 90
+      matching_condition = "and"
+      matchers = [for method in sort(keys(local.api_paths)) : {
+        type              = "http_method"
+        inverse           = true
+        match_http_method = { value = method }
+      }]
+      actions = local.deny_action
+    } if var.enable_api
+  ], [
+    for method, paths in local.api_paths : {
+      name               = "deny-${lower(method)}-path"
+      priority           = 80
+      matching_condition = "and"
+      matchers = concat([{
+        type              = "http_method"
+        inverse           = false
+        match_http_method = { value = method }
+      }], [for pattern in paths : {
+        type       = "path"
+        inverse    = true
+        match_path = { method = "regexp", value = pattern, ignore_case = false }
+      }], [for path in local.health_paths : {
+        type       = "path"
+        inverse    = true
+        match_path = { method = "exact", value = path, ignore_case = false }
+      } if method == "GET"])
+      actions = local.deny_action
+    } if var.enable_api
   ])
   lb_config = {
     name = "altinn-corr-poc-public"
@@ -95,8 +150,8 @@ resource "kubernetes_service_v1" "public" {
   }
   lifecycle {
     precondition {
-      condition     = var.allow_all ? length(var.allowed_cidrs) == 0 : length(var.allowed_cidrs) > 0
-      error_message = "Public mode requires an empty allowlist; restricted mode requires at least one approved IPv4 /32."
+      condition     = (!var.allow_all || var.enable_api) ? length(var.allowed_cidrs) > 0 : length(var.allowed_cidrs) == 0
+      error_message = "API or restricted mode requires approved IPv4 /32 addresses; public health-only mode requires an empty allowlist."
     }
     ignore_changes = [metadata[0].annotations["service.beta.kubernetes.io/upcloud-load-balancer-id"]]
   }
@@ -115,4 +170,11 @@ output "expected_rules" {
 }
 output "allowed_cidrs" {
   value = var.allowed_cidrs
+}
+
+output "allow_all" {
+  value = var.allow_all
+}
+output "api_enabled" {
+  value = var.enable_api
 }

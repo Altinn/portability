@@ -18,6 +18,10 @@ SERVICE = "correspondence-public"
 ANNOTATION = "service.beta.kubernetes.io/upcloud-load-balancer-id"
 HOST_PATTERN = re.compile(r"lb-([0-9a-f]{32})-[0-9]+\.upcloudlb\.com")
 
+HEALTH_PATHS = ("/healthz", "/health")
+API_PATHS = {'GET': ['^/correspondence/api/v1/correspondence$', '^/correspondence/api/v1/correspondence/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(/(details|content))?$', '^/correspondence/api/v1/correspondence/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/attachment/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/download$', '^/correspondence/api/v1/attachment/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(/(details|download))?$'], 'POST': ['^/correspondence/api/v1/correspondence(/upload)?$', '^/correspondence/api/v1/correspondence/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/(markasread|confirm)$', '^/correspondence/api/v1/attachment$', '^/correspondence/api/v1/attachment/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/upload$'], 'DELETE': ['^/correspondence/api/v1/correspondence/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/purge$']}
+API_PROBE_PATH = "/correspondence/api/v1/correspondence/00000000-0000-0000-0000-000000000001/details"
+
 
 def fail(message):
     raise SystemExit(message)
@@ -41,27 +45,34 @@ def approved_cidrs(raw):
     return sorted(result)
 
 
+def bool_input(name):
+    raw = os.environ.get(name, "").strip().lower()
+    if raw not in ("", "false", "true"):
+        fail(f"{name} must be true or false (unset defaults to false).")
+    return raw == "true"
+
+
 def prepare():
     work = Path(os.environ["WORK"])
     action = os.environ["TF_ACTION"]
-    # Verify uses the deployed state allowlist, not a changed GitHub variable.
-    allow_all = False
+    allow_all = api_enabled = False
     allow = []
     if action in ("plan", "apply"):
-        raw = os.environ.get("ALLOW_ALL", "").strip().lower()
-        if raw not in ("", "false", "true"):
-            fail("UPCLOUD_PUBLIC_ALLOW_ALL must be true or false (unset defaults to false).")
-        allow_all = raw == "true"
-        if not allow_all:
+        allow_all = bool_input("ALLOW_ALL")
+        api_enabled = bool_input("ENABLE_API")
+        if api_enabled and not bool_input("TEST_CONFIG_CONFIRMED"):
+            fail("API access requires explicit approval of test configuration and synthetic test data.")
+        if not allow_all or api_enabled:
             allow = approved_cidrs(os.environ.get("ALLOWED_CIDRS", ""))
     data = {"kubeconfig_path": os.environ["KUBECONFIG"], "cluster_id": (work / "cluster-id").read_text().strip(),
-            "enable_public_access": action in ("plan", "apply"), "allowed_cidrs": allow, "allow_all": allow_all}
+            "enable_public_access": action in ("plan", "apply"), "allowed_cidrs": allow,
+            "allow_all": allow_all, "enable_api": api_enabled}
     (work / "public.tfvars.json").write_text(json.dumps(data))
     if action in ("plan", "apply"):
-        print("Public access mode: all public IPv4; GET health paths only." if allow_all else
-              f"Public access mode: restricted; {len(allow)} approved IPv4 addresses.")
+        print("Public IPv4 health access." if allow_all else "Restricted health access.")
+        print(f"Functional API access: {'enabled' if api_enabled else 'disabled'}; {len(allow)} approved IPv4 addresses.")
     else:
-        print("Public access operation does not use current environment policy inputs.")
+        print("Operation uses persisted policy, not current environment inputs.")
 
 
 def guard_plan():
@@ -79,7 +90,7 @@ def guard_plan():
             if len(frontends) != 1 or frontends[0]["name"] != "https" or frontends[0]["port"] != 443 or frontends[0]["mode"] != "http" or frontends[0]["networks"] != [{"name": "public-IPv4"}]:
                 fail("Blocked unexpected public frontend configuration.")
             vars_ = json.loads((Path(os.environ["WORK"]) / "public.tfvars.json").read_text())
-            validate_persisted_policy(frontends[0]["rules"], vars_["allowed_cidrs"])
+            validate_persisted_policy(frontends[0]["rules"], vars_["allowed_cidrs"], vars_["allow_all"], vars_["enable_api"])
     print("PUBLIC_PLAN_SCOPE_OK")
 
 
@@ -123,31 +134,44 @@ def normalized_rule(rule):
     return (rule["name"], int(rule["priority"]), rule.get("matching_condition", "and"), tuple(sorted(matchers)), tuple(actions))
 
 
-def intended_rules(allow):
+def intended_rules(allow, allow_all, api_enabled):
     action = [{"type": "http_return", "action_http_return": {
         "status": 403, "content_type": "text/plain", "payload": base64.b64encode(DENIED).decode()}}]
     def rule(name, priority, matchers):
         return {"name": name, "priority": priority, "matching_condition": "and",
                 "matchers": matchers, "actions": action}
+    def path(value, method="exact"):
+        return {"type": "path", "inverse": True, "match_path": {"method": method, "value": value, "ignore_case": False}}
+    def method(value, inverse=True):
+        return {"type": "http_method", "inverse": inverse, "match_http_method": {"value": value}}
     rules = []
-    if allow:
-        rules.append(rule("deny-unapproved-source", 100, [
-            {"type": "src_ip", "inverse": True, "match_src_ip": {"value": cidr}} for cidr in allow]))
-    rules.extend([
-        rule("deny-non-health-path", 90, [
-            {"type": "path", "inverse": True, "match_path": {"method": "exact", "value": path, "ignore_case": False}}
-            for path in ("/healthz", "/health")]),
-        rule("deny-non-get", 80, [{"type": "http_method", "inverse": True, "match_http_method": {"value": "GET"}}])])
+    if not allow_all or api_enabled:
+        matchers = [{"type": "src_ip", "inverse": True, "match_src_ip": {"value": cidr}} for cidr in allow]
+        if allow_all:
+            matchers += [path(p) for p in HEALTH_PATHS]
+        rules.append(rule("deny-unapproved-source", 100, matchers))
+    if not api_enabled:
+        rules.extend([rule("deny-non-health-path", 90, [path(p) for p in HEALTH_PATHS]),
+                      rule("deny-non-get", 80, [method("GET")])])
+    else:
+        rules.append(rule("deny-unlisted-method", 90, [method(m) for m in sorted(API_PATHS)]))
+        for m, paths in API_PATHS.items():
+            matchers = [method(m, False)] + [path(p, "regexp") for p in paths]
+            if m == "GET":
+                matchers += [path(p) for p in HEALTH_PATHS]
+            rules.append(rule(f"deny-{m.lower()}-path", 80, matchers))
     return rules
 
 
-def validate_persisted_policy(expected, allow):
-    if not isinstance(allow, list) or not isinstance(expected, list) or not expected:
-        fail("Public access state has no active policy.")
+def validate_persisted_policy(expected, allow, allow_all, api_enabled):
+    if type(allow_all) is not bool or type(api_enabled) is not bool or not isinstance(allow, list) or not isinstance(expected, list) or not expected:
+        fail("Public access state has no valid active policy.")
+    if (not allow_all or api_enabled) != bool(allow):
+        fail("Restricted/API mode must have approved sources; public health-only mode must not.")
     if allow and approved_cidrs(",".join(allow)) != sorted(allow):
         fail("State allowlist is invalid.")
-    if sorted(map(normalized_rule, expected)) != sorted(map(normalized_rule, intended_rules(allow))):
-        fail("Stored policy differs from mandatory health-only policy; review immediately.")
+    if sorted(map(normalized_rule, expected)) != sorted(map(normalized_rule, intended_rules(allow, allow_all, api_enabled))):
+        fail("Stored policy differs from the mandatory access policy; review immediately.")
 
 
 def policy_matches(lb, expected, hostname, lb_id):
@@ -188,8 +212,9 @@ def verify():
     work = Path(os.environ["WORK"])
     expected = json.loads((work / "expected-rules.json").read_text())
     allow = json.loads((work / "allowed.json").read_text())
-    validate_persisted_policy(expected, allow)
-    allow_all = not allow
+    mode = json.loads((work / "mode.json").read_text())
+    allow_all, api_enabled = mode["allow_all"], mode["api_enabled"]
+    validate_persisted_policy(expected, allow, allow_all, api_enabled)
     svc = service()
     if svc["spec"]["type"] != "LoadBalancer" or len(svc["spec"]["ports"]) != 1:
         fail("Unexpected Kubernetes Service type or ports.")
@@ -225,50 +250,54 @@ def verify():
             fail("PUBLIC_POLICY_NOT_VERIFIED. Do not use endpoint; review UpCloud or run destroy immediately.")
         time.sleep(10)
     print("PUBLIC_LB_POLICY_READBACK_OK")
-    if allow_all:
-        runner_allowed = True
-        print("PUBLIC_IPV4_HEALTH_MODE_VERIFIED")
-    else:
+    runner_approved = False
+    if allow:
         runner = call(["curl", "-4", "--noproxy", "*", "--fail", "--silent", "--max-time", "15", "https://api.ipify.org"]).decode().strip()
-        runner_allowed = str(ipaddress.IPv4Address(runner)) + "/32" in allow
-    # Check TLS availability (certificate issuance can take a few minutes) and the actual denial body.
+        runner_approved = str(ipaddress.IPv4Address(runner)) + "/32" in allow
+    runner_health = allow_all or runner_approved
     for attempt in range(36):
         code, denied = request(hostname, "/healthz")
-        if runner_allowed and code == 200:
+        if (runner_health and code == 200) or (not runner_health and code == 403 and denied):
             break
-        if not runner_allowed and code == 403 and denied:
-            break
-        if not runner_allowed and code is not None and 200 <= code < 400:
-            fail("UNAPPROVED_SOURCE_NOT_BLOCKED. Run destroy immediately and investigate.")
+        if not runner_health and code is not None and 200 <= code < 400:
+            fail("UNAPPROVED_SOURCE_NOT_BLOCKED. Revert/destroy immediately.")
         if attempt == 35:
-            fail("HTTPS or source-IP verification inconclusive; inspect LB and destroy if policy cannot be verified.")
+            fail("Health HTTPS verification inconclusive; inspect LB and restore safe policy.")
         time.sleep(10)
-    # A non-health route must be denied regardless of source.
-    code, denied = request(hostname, "/__poc_access_denied__")
-    if code != 403 or not denied:
-        fail("Non-health path rejection not verified. Run destroy and investigate.")
-    if runner_allowed:
+    if runner_health:
         if request(hostname, "/health")[0] != 200:
             fail("External /health did not return HTTP 200.")
-        if request(hostname, "/healthz", "POST") != (403, True):
-            fail("Non-GET rejection not verified. Run destroy and investigate.")
-        print("EXTERNAL_HEALTH_OK (both paths; public IPv4)" if allow_all else "EXTERNAL_HEALTH_OK (both paths; approved runner)")
-        print("EXTERNAL_NON_GET_DENIED")
+        print("EXTERNAL_HEALTH_OK (both paths)")
     else:
         print("EXTERNAL_UNAPPROVED_SOURCE_DENIED (HTTP 403; verified policy marker)")
         print("POSITIVE_HEALTH_TEST_REQUIRED_FROM_APPROVED_CLIENT")
-    print("EXTERNAL_NON_HEALTH_PATH_DENIED; TLS verified")
+    for path, method in [("/", "GET"), ("/hangfire", "GET"), ("/correspondence/api/v1/swagger/index.html", "GET"),
+                         ("/correspondence/api/v1/statistics", "GET"), ("/healthz", "POST"), ("/health", "DELETE"),
+                         ("/correspondence/api/v1/correspondence/admin", "GET")]:
+        if request(hostname, path, method) != (403, True):
+            fail("Blocked path or method not rejected by LB. Revert/destroy immediately.")
+    print("EXTERNAL_ADMIN_PATHS_AND_DISALLOWED_METHODS_DENIED")
+    code, denied = request(hostname, API_PROBE_PATH)
+    if not api_enabled or not runner_approved:
+        if (code, denied) != (403, True):
+            fail("API access from unapproved source not blocked. Revert/destroy immediately.")
+        print("EXTERNAL_API_DENIED_BY_LB")
+        if api_enabled:
+            print("APPROVED_CLIENT_AUTH_TEST_REQUIRED")
+    else:
+        if code not in (401, 403) or denied:
+            fail("Approved runner did not receive application-level unauthenticated rejection; review routing/authentication.")
+        print("APPROVED_RUNNER_UNAUTHENTICATED_API_REJECTED")
+    print("PUBLIC_API_MODE_POLICY_VERIFIED" if api_enabled else "HEALTH_ONLY_POLICY_VERIFIED")
     print("PUBLIC_HTTPS_URL=https://" + hostname)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as f:
-            f.write("## Correspondence public health endpoint\n\n")
+            f.write("## Correspondence external access\n\n")
             f.write(f"- https://{hostname}/healthz\n- https://{hostname}/health\n")
-            f.write("- HTTPS certificate and LB policy verified.\n")
-            f.write("- Public IPv4 health-only access; both runner health checks passed.\n" if allow_all else
-                    "- Approved runner health checks passed.\n" if runner_allowed else
-                    "- Unapproved runner rejected; test both health paths from an approved workstation.\n")
-            f.write("- Other paths and non-GET requests are denied by policy. No business API access.\n")
+            f.write("- TLS and live policy verified.\n")
+            f.write("- Public IPv4 health endpoints.\n" if allow_all else "- IP-restricted health endpoints.\n")
+            f.write("- Functional API enabled for approved IPv4 sources only; approved-client authentication and business tests remain required.\n" if api_enabled else "- Health-only mode; all API routes blocked.\n")
 
 
 if __name__ == "__main__":
