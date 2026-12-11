@@ -18,3 +18,9 @@ variable "allowed_cidrs" {
     error_message = "Use at most ten explicitly approved public IPv4 /32 addresses."
   }
 }
+
+variable "allow_all" {
+  description = "Explicit opt-in to public IPv4 GET access to health endpoints only."
+  type        = bool
+  default     = false
+}

@@ -8,8 +8,8 @@ locals {
       payload      = base64encode("CORRESPONDENCE_POC_ACCESS_DENIED")
     }
   }]
-  rules = [
-    {
+  rules = concat([
+    for allow_all in [var.allow_all] : {
       name               = "deny-unapproved-source"
       priority           = 100
       matching_condition = "and"
@@ -19,7 +19,8 @@ locals {
         match_src_ip = { value = cidr }
       }]
       actions = local.deny_action
-    },
+    } if !allow_all
+  ], [
     {
       name               = "deny-non-health-path"
       priority           = 90
@@ -42,7 +43,7 @@ locals {
       }]
       actions = local.deny_action
     }
-  ]
+  ])
   lb_config = {
     name = "altinn-corr-poc-public"
     plan = "development"
@@ -94,8 +95,8 @@ resource "kubernetes_service_v1" "public" {
   }
   lifecycle {
     precondition {
-      condition     = length(var.allowed_cidrs) > 0
-      error_message = "Public access requires at least one approved IPv4 /32."
+      condition     = var.allow_all ? length(var.allowed_cidrs) == 0 : length(var.allowed_cidrs) > 0
+      error_message = "Public mode requires an empty allowlist; restricted mode requires at least one approved IPv4 /32."
     }
     ignore_changes = [metadata[0].annotations["service.beta.kubernetes.io/upcloud-load-balancer-id"]]
   }
