@@ -19,6 +19,10 @@ name: UpCloud - Correspondence Public Access
         description: Approved TT02 configuration, synthetic data and functional API test access
         type: boolean
         default: false
+      public_api_exposure_confirmed:
+        description: Public IPv4 exposure approved; all exposed API routes reviewed for authentication and authorization
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -51,6 +55,8 @@ jobs:
       ALLOWED_CIDRS: ${{ vars.UPCLOUD_PUBLIC_ALLOWED_CIDRS }}
       ALLOW_ALL: ${{ vars.UPCLOUD_PUBLIC_ALLOW_ALL }}
       ENABLE_API: ${{ vars.UPCLOUD_PUBLIC_ENABLE_API }}
+      API_ALLOW_ALL: ${{ vars.UPCLOUD_PUBLIC_API_ALLOW_ALL }}
+      PUBLIC_API_CONFIRMED: ${{ inputs.public_api_exposure_confirmed }}
       TEST_CONFIG_CONFIRMED: ${{ inputs.api_test_config_confirmed }}
     steps:
     - uses: actions/checkout@v6
@@ -201,7 +207,7 @@ jobs:
         set -euo pipefail
         terraform -chdir="$TF_ROOT" output -json expected_rules > "$WORK/expected-rules.json"
         terraform -chdir="$TF_ROOT" output -json allowed_cidrs > "$WORK/allowed.json"
-        terraform -chdir="$TF_ROOT" output -json | jq -e '{allow_all: (if has("allow_all") then .allow_all.value else (.allowed_cidrs.value | length == 0) end), api_enabled: (if has("api_enabled") then .api_enabled.value else false end)}' > "$WORK/mode.json"
+        terraform -chdir="$TF_ROOT" output -json | jq -e '{allow_all: (if has("allow_all") then .allow_all.value else (.allowed_cidrs.value | length == 0) end), api_enabled: (if has("api_enabled") then .api_enabled.value else false end), api_allow_all: (if has("api_allow_all") then .api_allow_all.value else false end)}' > "$WORK/mode.json"
         python3 tools/ci/upcloud-public-access.py verify
     - name: Verify public service removed
       shell: bash

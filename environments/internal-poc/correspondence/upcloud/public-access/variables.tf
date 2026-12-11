@@ -20,13 +20,19 @@ variable "allowed_cidrs" {
 }
 
 variable "allow_all" {
-  description = "Explicit opt-in to public IPv4 GET health access; API always requires approved IPv4 addresses."
+  description = "Explicit opt-in to public IPv4 GET health access."
   type        = bool
   default     = false
 }
 
 variable "enable_api" {
-  description = "Allow only the reviewed functional API routes and methods from approved IPv4 /32 addresses."
+  description = "Allow only the reviewed functional API routes and methods."
+  type        = bool
+  default     = false
+}
+
+variable "api_allow_all" {
+  description = "Explicit opt-in to public IPv4 API access when enable_api and allow_all are true. Application authentication and authorization remain mandatory."
   type        = bool
   default     = false
 }

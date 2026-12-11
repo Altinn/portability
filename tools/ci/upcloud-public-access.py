@@ -52,25 +52,34 @@ def bool_input(name):
     return raw == "true"
 
 
+def source_restricted(allow_all, api_enabled, api_allow_all):
+    return not allow_all or (api_enabled and not api_allow_all)
+
+
 def prepare():
     work = Path(os.environ["WORK"])
     action = os.environ["TF_ACTION"]
-    allow_all = api_enabled = False
+    allow_all = api_enabled = api_allow_all = False
     allow = []
     if action in ("plan", "apply"):
         allow_all = bool_input("ALLOW_ALL")
         api_enabled = bool_input("ENABLE_API")
         if api_enabled and not bool_input("TEST_CONFIG_CONFIRMED"):
             fail("API access requires explicit approval of test configuration and synthetic test data.")
-        if not allow_all or api_enabled:
+        api_allow_all = bool_input("API_ALLOW_ALL") and api_enabled
+        if api_allow_all and not allow_all:
+            fail("Public API mode requires UPCLOUD_PUBLIC_ALLOW_ALL=true.")
+        if api_allow_all and not bool_input("PUBLIC_API_CONFIRMED"):
+            fail("Public API mode requires explicit approval of internet exposure and review of authentication/authorization on every exposed route.")
+        if source_restricted(allow_all, api_enabled, api_allow_all):
             allow = approved_cidrs(os.environ.get("ALLOWED_CIDRS", ""))
     data = {"kubeconfig_path": os.environ["KUBECONFIG"], "cluster_id": (work / "cluster-id").read_text().strip(),
             "enable_public_access": action in ("plan", "apply"), "allowed_cidrs": allow,
-            "allow_all": allow_all, "enable_api": api_enabled}
+            "allow_all": allow_all, "enable_api": api_enabled, "api_allow_all": api_allow_all}
     (work / "public.tfvars.json").write_text(json.dumps(data))
     if action in ("plan", "apply"):
         print("Public IPv4 health access." if allow_all else "Restricted health access.")
-        print(f"Functional API access: {'enabled' if api_enabled else 'disabled'}; {len(allow)} approved IPv4 addresses.")
+        print(f"Functional API access: {'public IPv4' if api_allow_all else 'IP-restricted' if api_enabled else 'disabled'}; {len(allow)} effective approved IPv4 addresses.")
     else:
         print("Operation uses persisted policy, not current environment inputs.")
 
@@ -90,7 +99,7 @@ def guard_plan():
             if len(frontends) != 1 or frontends[0]["name"] != "https" or frontends[0]["port"] != 443 or frontends[0]["mode"] != "http" or frontends[0]["networks"] != [{"name": "public-IPv4"}]:
                 fail("Blocked unexpected public frontend configuration.")
             vars_ = json.loads((Path(os.environ["WORK"]) / "public.tfvars.json").read_text())
-            validate_persisted_policy(frontends[0]["rules"], vars_["allowed_cidrs"], vars_["allow_all"], vars_["enable_api"])
+            validate_persisted_policy(frontends[0]["rules"], vars_["allowed_cidrs"], vars_["allow_all"], vars_["enable_api"], vars_["api_allow_all"])
     print("PUBLIC_PLAN_SCOPE_OK")
 
 
@@ -134,7 +143,7 @@ def normalized_rule(rule):
     return (rule["name"], int(rule["priority"]), rule.get("matching_condition", "and"), tuple(sorted(matchers)), tuple(actions))
 
 
-def intended_rules(allow, allow_all, api_enabled):
+def intended_rules(allow, allow_all, api_enabled, api_allow_all=False):
     action = [{"type": "http_return", "action_http_return": {
         "status": 403, "content_type": "text/plain", "payload": base64.b64encode(DENIED).decode()}}]
     def rule(name, priority, matchers):
@@ -145,7 +154,7 @@ def intended_rules(allow, allow_all, api_enabled):
     def method(value, inverse=True):
         return {"type": "http_method", "inverse": inverse, "match_http_method": {"value": value}}
     rules = []
-    if not allow_all or api_enabled:
+    if source_restricted(allow_all, api_enabled, api_allow_all):
         matchers = [{"type": "src_ip", "inverse": True, "match_src_ip": {"value": cidr}} for cidr in allow]
         if allow_all:
             matchers += [path(p) for p in HEALTH_PATHS]
@@ -163,14 +172,16 @@ def intended_rules(allow, allow_all, api_enabled):
     return rules
 
 
-def validate_persisted_policy(expected, allow, allow_all, api_enabled):
-    if type(allow_all) is not bool or type(api_enabled) is not bool or not isinstance(allow, list) or not isinstance(expected, list) or not expected:
+def validate_persisted_policy(expected, allow, allow_all, api_enabled, api_allow_all=False):
+    if type(allow_all) is not bool or type(api_enabled) is not bool or type(api_allow_all) is not bool or not isinstance(allow, list) or not isinstance(expected, list) or not expected:
         fail("Public access state has no valid active policy.")
-    if (not allow_all or api_enabled) != bool(allow):
-        fail("Restricted/API mode must have approved sources; public health-only mode must not.")
+    if api_allow_all and not (allow_all and api_enabled):
+        fail("Invalid persisted public API mode.")
+    if source_restricted(allow_all, api_enabled, api_allow_all) != bool(allow):
+        fail("Restricted mode must have approved sources; fully public mode must not.")
     if allow and approved_cidrs(",".join(allow)) != sorted(allow):
         fail("State allowlist is invalid.")
-    if sorted(map(normalized_rule, expected)) != sorted(map(normalized_rule, intended_rules(allow, allow_all, api_enabled))):
+    if sorted(map(normalized_rule, expected)) != sorted(map(normalized_rule, intended_rules(allow, allow_all, api_enabled, api_allow_all))):
         fail("Stored policy differs from the mandatory access policy; review immediately.")
 
 
@@ -214,7 +225,8 @@ def verify():
     allow = json.loads((work / "allowed.json").read_text())
     mode = json.loads((work / "mode.json").read_text())
     allow_all, api_enabled = mode["allow_all"], mode["api_enabled"]
-    validate_persisted_policy(expected, allow, allow_all, api_enabled)
+    api_allow_all = mode.get("api_allow_all", False)
+    validate_persisted_policy(expected, allow, allow_all, api_enabled, api_allow_all)
     svc = service()
     if svc["spec"]["type"] != "LoadBalancer" or len(svc["spec"]["ports"]) != 1:
         fail("Unexpected Kubernetes Service type or ports.")
@@ -278,7 +290,7 @@ def verify():
             fail("Blocked path or method not rejected by LB. Revert/destroy immediately.")
     print("EXTERNAL_ADMIN_PATHS_AND_DISALLOWED_METHODS_DENIED")
     code, denied = request(hostname, API_PROBE_PATH)
-    if not api_enabled or not runner_approved:
+    if not api_enabled or not (api_allow_all or runner_approved):
         if (code, denied) != (403, True):
             fail("API access from unapproved source not blocked. Revert/destroy immediately.")
         print("EXTERNAL_API_DENIED_BY_LB")
@@ -287,7 +299,9 @@ def verify():
     else:
         if code not in (401, 403) or denied:
             fail("Approved runner did not receive application-level unauthenticated rejection; review routing/authentication.")
-        print("APPROVED_RUNNER_UNAUTHENTICATED_API_REJECTED")
+        print("PUBLIC_RUNNER_UNAUTHENTICATED_API_REJECTED" if api_allow_all else "APPROVED_RUNNER_UNAUTHENTICATED_API_REJECTED")
+    if api_allow_all:
+        print("PUBLIC_IPV4_API_MODE_VERIFIED")
     print("PUBLIC_API_MODE_POLICY_VERIFIED" if api_enabled else "HEALTH_ONLY_POLICY_VERIFIED")
     print("PUBLIC_HTTPS_URL=https://" + hostname)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -297,7 +311,7 @@ def verify():
             f.write(f"- https://{hostname}/healthz\n- https://{hostname}/health\n")
             f.write("- TLS and live policy verified.\n")
             f.write("- Public IPv4 health endpoints.\n" if allow_all else "- IP-restricted health endpoints.\n")
-            f.write("- Functional API enabled for approved IPv4 sources only; approved-client authentication and business tests remain required.\n" if api_enabled else "- Health-only mode; all API routes blocked.\n")
+            f.write("- Functional API enabled for all public IPv4 sources; unauthenticated probe rejected; authenticated tests remain required.\n" if api_allow_all else "- Functional API enabled for approved IPv4 sources only; approved-client authentication and business tests remain required.\n" if api_enabled else "- Health-only mode; all API routes blocked.\n")
 
 
 if __name__ == "__main__":

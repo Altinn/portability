@@ -26,6 +26,8 @@ locals {
       "^/correspondence/api/v1/correspondence/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/purge$",
     ]
   }
+  api_public = var.enable_api && var.api_allow_all
+  restrict_source = !var.allow_all || (var.enable_api && !local.api_public)
   rules = concat([
     for restricted in [true] : {
       name               = "deny-unapproved-source"
@@ -41,7 +43,7 @@ locals {
         match_path = { method = "exact", value = path, ignore_case = false }
       } if var.allow_all])
       actions = local.deny_action
-    } if !var.allow_all || var.enable_api
+    } if local.restrict_source
   ], [
     for health_only in [true] : {
       name               = "deny-non-health-path"
@@ -150,8 +152,12 @@ resource "kubernetes_service_v1" "public" {
   }
   lifecycle {
     precondition {
-      condition     = (!var.allow_all || var.enable_api) ? length(var.allowed_cidrs) > 0 : length(var.allowed_cidrs) == 0
-      error_message = "API or restricted mode requires approved IPv4 /32 addresses; public health-only mode requires an empty allowlist."
+      condition     = local.restrict_source ? length(var.allowed_cidrs) > 0 : length(var.allowed_cidrs) == 0
+      error_message = "IP-restricted mode requires approved IPv4 /32 addresses; fully public mode requires an empty effective allowlist."
+    }
+    precondition {
+      condition     = !local.api_public || var.allow_all
+      error_message = "Public API mode requires public health mode (allow_all=true)."
     }
     ignore_changes = [metadata[0].annotations["service.beta.kubernetes.io/upcloud-load-balancer-id"]]
   }
@@ -177,4 +183,8 @@ output "allow_all" {
 }
 output "api_enabled" {
   value = var.enable_api
+}
+
+output "api_allow_all" {
+  value = local.api_public
 }
